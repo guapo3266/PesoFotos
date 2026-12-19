@@ -22,16 +22,11 @@ concurrency:
 
 jobs:
   test-core:
-    name: PesoFotosCore (Ubuntu Swift 6.2)
+    name: PesoFotosCore (Ubuntu Swift)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-
-      - name: Set up Swift 6.2
-        uses: swift-actions/setup-swift@v3
-        with:
-          swift-version: "6.2"
 
       - name: Swift version
         run: swift --version

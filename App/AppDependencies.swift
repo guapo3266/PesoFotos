@@ -247,27 +247,27 @@ nonisolated private struct PreviewPhotoLibraryStub: PhotoLibraryProviding {
     func requestAuthorization() async -> PhotoAuthorizationState { .authorized }
 
     func fetchAssetDescriptors() async throws -> [RawAssetDescriptor] {
-        items.map {
+        items.map { item in
             RawAssetDescriptor(
-                id: $0.id,
-                mediaKind: $0.mediaKind,
-                isLivePhoto: $0.categories.contains(.livePhotos),
-                isScreenshot: $0.categories.contains(.screenshots),
-                hasAdjustments: $0.hasAdjustments,
-                isFavorite: $0.isFavorite,
-                originalChoiceIsRAW: $0.isRAW,
-                creationDate: $0.creationDate,
-                modificationDate: $0.modificationDate,
-                duration: $0.duration,
-                pixelWidth: $0.pixelWidth,
-                pixelHeight: $0.pixelHeight,
-                resources: $0.resourceBreakdown.enumerated().map { idx, part in
+                id: item.id,
+                mediaKind: item.mediaKind,
+                isLivePhoto: item.categories.contains(.livePhotos),
+                isScreenshot: item.categories.contains(.screenshots),
+                hasAdjustments: item.hasAdjustments,
+                isFavorite: item.isFavorite,
+                originalChoiceIsRAW: item.isRAW,
+                creationDate: item.creationDate,
+                modificationDate: item.modificationDate,
+                duration: item.duration,
+                pixelWidth: item.pixelWidth,
+                pixelHeight: item.pixelHeight,
+                resources: item.resourceBreakdown.enumerated().map { idx, part in
                     ResourceDescriptor(
                         typeRawValue: idx + 1,
                         typeLabel: part.typeLabel,
                         filename: part.filename,
                         utIdentifier: part.utIdentifier,
-                        conformsToRAW: $0.isRAW
+                        conformsToRAW: item.isRAW
                     )
                 }
             )
