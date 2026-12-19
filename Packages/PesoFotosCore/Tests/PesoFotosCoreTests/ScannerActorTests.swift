@@ -710,6 +710,51 @@ struct ScannerActorTests {
         #expect(await cache.loadAnchor() == nil)
     }
 
+    @Test func clearCacheForgetsRecordsAndAnchorSoEverythingIsMeasuredAgain() async throws {
+        let video = makeDescriptor(id: "v1", kind: .video)
+        let cachedItem = MediaAssetItem(
+            id: video.id,
+            mediaKind: .video,
+            categories: [.all, .videos],
+            localBytes: 700,
+            availability: .local,
+            sizeMethod: .resourceMetadataFileSize,
+            measuredAt: fixedDate
+        )
+        let cache = InMemoryScanCacheActor(
+            initialRecords: [
+                video.id: CachedAssetRecord(
+                    id: video.id,
+                    modificationDate: video.modificationDate,
+                    resourceSignature: video.resourceSignature,
+                    measuredAt: fixedDate,
+                    item: cachedItem,
+                    availability: .local
+                ),
+            ],
+            anchor: ScanAnchor(token: Data("token".utf8), scope: .allMedia)
+        )
+        let measurer = MockSizeMeasurer(resultsByID: [:])
+        let scanner = MediaScannerActor(
+            library: MockPhotoLibrary(descriptors: [video]),
+            measurer: measurer,
+            cache: cache,
+            now: { fixedDate }
+        )
+
+        await scanner.clearCache()
+        #expect(try await cache.loadAll().isEmpty)
+        #expect(await cache.loadAnchor() == nil)
+
+        var updates: [ScanUpdate] = []
+        let stream = await scanner.scan(scope: .allMedia)
+        for await update in stream {
+            updates.append(update)
+        }
+        #expect(updates.first?.addedOrUpdatedItems.isEmpty == true)
+        #expect(await measurer.snapshotMeasuredIDs() == [video.id])
+    }
+
     @Test func measuresProbableHeaviestItemsFirst() async throws {
         let descriptors = [
             RawAssetDescriptor(id: "v-short", mediaKind: .video, duration: 5, pixelWidth: 1920, pixelHeight: 1080),

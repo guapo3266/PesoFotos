@@ -78,6 +78,16 @@ public actor MediaScannerActor {
         activeTask?.cancel()
     }
 
+    /// Stops any running scan, waits until it has flushed, then wipes every cached record and the
+    /// change anchor, so the next scan measures the whole library from scratch.
+    public func clearCache() async {
+        if let runningTask = activeTask {
+            runningTask.cancel()
+            await runningTask.value
+        }
+        try? await cache.clear()
+    }
+
     private func clearActiveTaskIfMatching(scanID: UUID) {
         guard activeScanID == scanID else { return }
         activeScanID = nil

@@ -241,6 +241,44 @@ struct BrowserStoreTests {
         #expect(store.progress.phase == .completed)
     }
 
+    @Test("Desde cero clears the cache and measures the library again")
+    @MainActor
+    func clearCacheAndRescanMeasuresFromScratch() async throws {
+        let library = StubPhotoLibrary(descriptors: [RawAssetDescriptor(id: "v1", mediaKind: .video)])
+        let staleItem = makeLocalItem(id: "v1", bytes: 999)
+        let descriptor = RawAssetDescriptor(id: "v1", mediaKind: .video)
+        let cache = InMemoryScanCacheActor(initialRecords: [
+            "v1": CachedAssetRecord(
+                id: "v1",
+                modificationDate: descriptor.modificationDate,
+                resourceSignature: descriptor.resourceSignature,
+                measuredAt: staleItem.measuredAt,
+                item: staleItem,
+                availability: .local
+            ),
+        ])
+        let scanner = MediaScannerActor(
+            library: library,
+            measurer: StubMeasurer(bytesByID: ["v1": 2_000]),
+            cache: cache,
+            batchItemThreshold: 1,
+            batchInterval: .milliseconds(10)
+        )
+        let store = BrowserStore(scanner: scanner, library: library)
+
+        store.startScan()
+        try await waitUntil { store.progress.phase == .completed }
+        #expect(store.catalogByID["v1"]?.localBytes == 999) // cache hit: not re-measured
+        #expect(!store.isColdStartScan)
+
+        store.clearCacheAndRescan()
+        #expect(store.catalogByID.isEmpty)
+        #expect(store.isColdStartScan)
+        try await waitUntil { store.progress.phase == .completed }
+        #expect(store.catalogByID["v1"]?.localBytes == 2_000)
+        #expect(store.catalogByID["v1"]?.isFromCache == false)
+    }
+
     @Test("Drag selection selects the index range and deselects when starting on a selected item")
     @MainActor
     func dragSelectionSessionRanges() throws {

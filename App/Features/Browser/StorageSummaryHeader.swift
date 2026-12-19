@@ -11,10 +11,14 @@ struct StorageSummaryHeader: View {
     let hasCachedItems: Bool
     let oldestCachedDate: Date?
     let needsRefreshNotice: Bool
+    let isColdStartScan: Bool
     let onCancelScan: () -> Void
     let onRescan: () -> Void
+    let onClearCacheAndRescan: () -> Void
     let onToggleVideosOnly: (Bool) -> Void
     let onDismissRefreshNotice: () -> Void
+
+    @State private var isConfirmingColdStart = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -86,12 +90,9 @@ struct StorageSummaryHeader: View {
                     .font(.caption)
                     .foregroundStyle(.red)
             } else if progress.phase == .completed {
-                Label(
-                    "Escaneo completado en \(MediaFormatting.elapsed(progress.elapsedSeconds)) · \(progress.scannedCount) elementos",
-                    systemImage: "checkmark.circle.fill"
-                )
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.green)
+                Label(completionSummary, systemImage: isColdStartScan ? "stopwatch.fill" : "checkmark.circle.fill")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.green)
             } else if progress.phase == .cancelled {
                 Label("Escaneo cancelado. Se conservan los resultados medidos.", systemImage: "pause.circle")
                     .font(.caption)
@@ -128,6 +129,16 @@ struct StorageSummaryHeader: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 } else {
+                    Button {
+                        isConfirmingColdStart = true
+                    } label: {
+                        Image(systemName: "stopwatch")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel("Borrar caché y medir la velocidad desde cero")
+
                     Button {
                         onRescan()
                     } label: {
@@ -174,6 +185,30 @@ struct StorageSummaryHeader: View {
         }
         .padding(14)
         .background(.secondary.opacity(0.08), in: .rect(cornerRadius: 16))
+        .confirmationDialog(
+            "¿Medir todo desde cero?",
+            isPresented: $isConfirmingColdStart,
+            titleVisibility: .visible
+        ) {
+            Button("Borrar caché y medir", role: .destructive) {
+                onClearCacheAndRescan()
+            }
+            Button("Cancelar", role: .cancel) {}
+        } message: {
+            Text("Se olvidan las mediciones guardadas y se analiza la fototeca completa como en el primer uso, para ver cuánto tarda. No se borra ninguna foto ni video.")
+        }
+    }
+
+    /// "Desde cero en 8,4 s · 12.345 elementos · 1.470 por segundo".
+    private var completionSummary: String {
+        let time = MediaFormatting.elapsed(progress.elapsedSeconds)
+        var text = isColdStartScan ? "Desde cero en \(time)" : "Escaneo completado en \(time)"
+        text += " · \(progress.scannedCount.formatted()) elementos"
+        if progress.elapsedSeconds >= 0.05, progress.scannedCount > 0 {
+            let perSecond = Int((Double(progress.scannedCount) / progress.elapsedSeconds).rounded())
+            text += " · \(perSecond.formatted()) por segundo"
+        }
+        return text
     }
 
     private var phaseLabel: String {

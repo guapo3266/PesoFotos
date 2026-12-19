@@ -224,11 +224,15 @@ struct BrowserView: View {
                 hasCachedItems: browserStore.hasCachedItems,
                 oldestCachedDate: browserStore.oldestCachedMeasurementDate,
                 needsRefreshNotice: browserStore.needsRefreshNotice,
+                isColdStartScan: browserStore.isColdStartScan,
                 onCancelScan: {
                     browserStore.cancelScan()
                 },
                 onRescan: {
                     browserStore.startScan(forceRescan: true)
+                },
+                onClearCacheAndRescan: {
+                    browserStore.clearCacheAndRescan()
                 },
                 onToggleVideosOnly: { videosOnly in
                     browserStore.setScanScope(videosOnly ? .videosOnly : .allMedia, restartScan: true)

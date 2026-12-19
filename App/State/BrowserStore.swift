@@ -13,6 +13,8 @@ final class BrowserStore {
     private(set) var hasCachedItems = false
     private(set) var oldestCachedMeasurementDate: Date?
     private(set) var needsRefreshNotice = false
+    /// The current/last scan started from an empty cache ("Desde cero"): its time is a true benchmark.
+    private(set) var isColdStartScan = false
 
     var selectedFilter: MediaCategoryFilter = .all
     var sortOption: SortOption = .largestFirst
@@ -70,15 +72,34 @@ final class BrowserStore {
     }
 
     func startScan(scope: ScanScope? = nil, forceRescan: Bool = false) {
+        beginScan(scope: scope, forceRescan: forceRescan, clearingCacheFirst: false)
+    }
+
+    /// Speed test: forgets every measurement (cache, change anchor and what is on screen) and scans
+    /// the library from zero, so "Escaneo completado en X s" reflects a first launch.
+    func clearCacheAndRescan() {
+        catalogByID.removeAll()
+        selectedIDs.removeAll()
+        recomputeDerivedState()
+        progress = ScanProgress(phase: .enumerating)
+        beginScan(scope: nil, forceRescan: false, clearingCacheFirst: true)
+    }
+
+    private func beginScan(scope: ScanScope?, forceRescan: Bool, clearingCacheFirst: Bool) {
         let resolvedScope = scope ?? scanScope
         scanScope = resolvedScope
         persistPreferences()
         needsRefreshNotice = false
         shouldResumeScanOnForeground = false
+        isColdStartScan = clearingCacheFirst
 
         scanTask?.cancel()
         let scanner = self.scanner
         let task = Task { [weak self] in
+            if clearingCacheFirst {
+                await scanner.clearCache()
+                if Task.isCancelled { return }
+            }
             let stream = await scanner.scan(scope: resolvedScope, forceRescan: forceRescan)
             for await update in stream {
                 guard let self else { break }
