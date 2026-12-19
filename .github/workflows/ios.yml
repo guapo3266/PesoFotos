@@ -111,7 +111,6 @@ jobs:
 
   build-unsigned-ipa:
     name: Build Unsigned IPA (Sideloadly)
-    needs: ci-test
     if: github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.publish_testflight == true)
     runs-on: xcode-27
     steps:

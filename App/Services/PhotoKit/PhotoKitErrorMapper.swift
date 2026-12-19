@@ -25,6 +25,50 @@ nonisolated final class OnceGate: @unchecked Sendable {
     }
 }
 
+/// Thread-safe one-shot wrapper around `CheckedContinuation` that handles early cancellation
+/// and watchdog timeouts without risking double-resume or leaked continuations.
+nonisolated final class OnceContinuation<Value: Sendable>: @unchecked Sendable {
+    nonisolated private struct State {
+        var continuation: CheckedContinuation<Value, Never>?
+        var pendingValue: Value?
+        var isResumed = false
+    }
+
+    private let state = OSAllocatedUnfairLock<State>(initialState: State())
+
+    func install(_ continuation: CheckedContinuation<Value, Never>) {
+        let immediateValue: Value? = state.withLock { current in
+            if current.isResumed {
+                return nil
+            }
+            if let pending = current.pendingValue {
+                current.pendingValue = nil
+                current.isResumed = true
+                return pending
+            }
+            current.continuation = continuation
+            return nil
+        }
+        if let immediateValue {
+            continuation.resume(returning: immediateValue)
+        }
+    }
+
+    func resume(returning value: Value) {
+        let continuation: CheckedContinuation<Value, Never>? = state.withLock { current in
+            guard !current.isResumed else { return nil }
+            if let existing = current.continuation {
+                current.continuation = nil
+                current.isResumed = true
+                return existing
+            }
+            current.pendingValue = value
+            return nil
+        }
+        continuation?.resume(returning: value)
+    }
+}
+
 /// Coordinates race-free cancellation between `withTaskCancellationHandler` and PhotoKit request IDs.
 nonisolated final class RequestIDBox: @unchecked Sendable {
     private struct Slot: Sendable {

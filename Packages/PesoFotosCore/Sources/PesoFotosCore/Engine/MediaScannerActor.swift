@@ -218,17 +218,15 @@ public actor MediaScannerActor {
             return
         }
 
-        if !warmStartItems.isEmpty || !staleIDs.isEmpty {
-            progress.phase = videosToMeasure.isEmpty ? .scanningPhotos : .scanningVideos
-            progress.elapsedSeconds = Self.elapsedSeconds(since: scanStart, using: clock)
-            continuation.yield(
-                ScanUpdate(
-                    progress: progress,
-                    addedOrUpdatedItems: warmStartItems,
-                    removedIDs: staleIDs
-                )
+        progress.phase = videosToMeasure.isEmpty ? .scanningPhotos : .scanningVideos
+        progress.elapsedSeconds = Self.elapsedSeconds(since: scanStart, using: clock)
+        continuation.yield(
+            ScanUpdate(
+                progress: progress,
+                addedOrUpdatedItems: warmStartItems,
+                removedIDs: staleIDs
             )
-        }
+        )
 
         var emittedCancelled = false
 
@@ -262,6 +260,11 @@ public actor MediaScannerActor {
                 progress.elapsedSeconds = Self.elapsedSeconds(since: scanStart, using: clock)
                 continuation.yield(ScanUpdate(progress: progress))
             } else {
+                if !videosToMeasure.isEmpty {
+                    progress.phase = .scanningPhotos
+                    progress.elapsedSeconds = Self.elapsedSeconds(since: scanStart, using: clock)
+                    continuation.yield(ScanUpdate(progress: progress))
+                }
                 let outcome = await runPhase(
                     descriptors: photosToMeasure,
                     maxConcurrency: photoConcurrency,
@@ -360,7 +363,8 @@ public actor MediaScannerActor {
                 )
 
                 let pendingCount = pendingItems.count + pendingRemovedIDs.count
-                let shouldEmit = pendingCount >= batchItemThreshold
+                let shouldEmit = progress.scannedCount == 1
+                    || pendingCount >= batchItemThreshold
                     || pendingCacheRecords.count >= batchItemThreshold
                     || lastEmitInstant.duration(to: clock.now) >= batchInterval
 
@@ -493,7 +497,7 @@ public actor MediaScannerActor {
         measuredAt: Date
     ) -> MediaAssetItem {
         let categories = classifier.classify(descriptor: descriptor, measurement: measurement)
-        let isRAW = DefaultAssetClassifier.isRAW(descriptor: descriptor)
+        let isRAW = DefaultAssetClassifier.isRAW(descriptor: descriptor, measurement: measurement)
         let codecDisplay = measurement.codecDisplayName
             ?? MediaAssetItem.codecDisplayName(forFourCC: measurement.videoCodecFourCC)
 
@@ -512,7 +516,7 @@ public actor MediaScannerActor {
             duration: descriptor.duration,
             pixelWidth: descriptor.pixelWidth,
             pixelHeight: descriptor.pixelHeight,
-            filename: Self.primaryFilename(for: descriptor),
+            filename: Self.primaryFilename(for: descriptor, measurement: measurement),
             videoCodecFourCC: measurement.videoCodecFourCC,
             codecDisplayName: codecDisplay,
             isProRes: measurement.isProRes,
@@ -522,17 +526,33 @@ public actor MediaScannerActor {
         )
     }
 
-    private static func primaryFilename(for descriptor: RawAssetDescriptor) -> String? {
+    private static func primaryFilename(
+        for descriptor: RawAssetDescriptor,
+        measurement: AssetMeasurementResult
+    ) -> String? {
         // PHAssetResourceType: photo=1, video=2, fullSizePhoto=5, fullSizeVideo=6, alternatePhoto=4
         let preferredTypes = [1, 2, 5, 6, 4]
+        if let name = preferredFilename(in: measurement.resources, preferredTypes: preferredTypes) {
+            return name
+        }
+        if let name = preferredFilename(in: descriptor.resources, preferredTypes: preferredTypes) {
+            return name
+        }
+        return measurement.breakdown.first(where: { !($0.filename ?? "").isEmpty })?.filename
+    }
+
+    private static func preferredFilename(
+        in resources: [ResourceDescriptor],
+        preferredTypes: [Int]
+    ) -> String? {
         for rawType in preferredTypes {
-            if let name = descriptor.resources.first(where: {
+            if let name = resources.first(where: {
                 $0.typeRawValue == rawType && !($0.filename ?? "").isEmpty
             })?.filename {
                 return name
             }
         }
-        return descriptor.resources.first(where: { !($0.filename ?? "").isEmpty })?.filename
+        return resources.first(where: { !($0.filename ?? "").isEmpty })?.filename
     }
 
     private static func elapsedSeconds(

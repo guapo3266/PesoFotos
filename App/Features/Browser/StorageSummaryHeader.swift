@@ -50,17 +50,29 @@ struct StorageSummaryHeader: View {
 
             if progress.phase.isRunning {
                 VStack(alignment: .leading, spacing: 6) {
-                    ProgressView(value: progress.fractionCompleted)
-                        .tint(.accentColor)
+                    if progress.totalCount > 0 {
+                        ProgressView(value: progress.fractionCompleted)
+                            .tint(.accentColor)
+                    }
 
-                    HStack {
+                    HStack(spacing: 8) {
+                        if progress.phase == .enumerating || progress.totalCount == 0 {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
                         Text(phaseLabel)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text("\(progress.scannedCount) de \(progress.totalCount)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        if progress.totalCount > 0 {
+                            Text("\(progress.scannedCount) de \(progress.totalCount)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Preparando…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             } else if case .failed(let message) = progress.phase {

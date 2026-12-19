@@ -89,6 +89,8 @@ public struct AssetMeasurementResult: Sendable, Equatable {
     public let videoCodecFourCC: String?
     public let codecDisplayName: String?
     public let isProRes: Bool
+    public let resources: [ResourceDescriptor]
+    public let isRAW: Bool
 
     public init(
         availability: LocalAvailability,
@@ -97,7 +99,9 @@ public struct AssetMeasurementResult: Sendable, Equatable {
         breakdown: [ResourceSizeBreakdown] = [],
         videoCodecFourCC: String? = nil,
         codecDisplayName: String? = nil,
-        isProRes: Bool = false
+        isProRes: Bool = false,
+        resources: [ResourceDescriptor] = [],
+        isRAW: Bool = false
     ) {
         self.availability = availability
         self.totalLocalBytes = totalLocalBytes
@@ -106,6 +110,8 @@ public struct AssetMeasurementResult: Sendable, Equatable {
         self.videoCodecFourCC = videoCodecFourCC
         self.codecDisplayName = codecDisplayName
         self.isProRes = isProRes
+        self.resources = resources
+        self.isRAW = isRAW
     }
 }
 

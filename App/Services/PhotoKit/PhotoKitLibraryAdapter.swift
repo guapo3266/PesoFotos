@@ -1,6 +1,5 @@
 import Foundation
 import Photos
-import UniformTypeIdentifiers
 import PesoFotosCore
 
 nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding, @unchecked Sendable {
@@ -47,38 +46,46 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
     nonisolated func fetchAssetDescriptors() async throws -> [RawAssetDescriptor] {
         registerObserverIfNeeded()
 
-        let options = PHFetchOptions()
-        options.includeHiddenAssets = false
-        options.includeAllBurstAssets = false
+        let fetchTask = Task.detached(priority: .userInitiated) { [self] in
+            let options = PHFetchOptions()
+            options.includeHiddenAssets = false
+            options.includeAllBurstAssets = false
 
-        let fetchResult = PHAsset.fetchAssets(with: options)
-        var descriptors: [RawAssetDescriptor] = []
-        descriptors.reserveCapacity(fetchResult.count)
-        var snapshotMap: [String: PHAsset] = [:]
-        snapshotMap.reserveCapacity(fetchResult.count)
+            let fetchResult = PHAsset.fetchAssets(with: options)
+            var descriptors: [RawAssetDescriptor] = []
+            descriptors.reserveCapacity(fetchResult.count)
+            var snapshotMap: [String: PHAsset] = [:]
+            snapshotMap.reserveCapacity(fetchResult.count)
 
-        for index in 0..<fetchResult.count {
-            if Task.isCancelled {
-                break
-            }
-            autoreleasepool {
-                let asset = fetchResult.object(at: index)
-                guard asset.mediaType == .image || asset.mediaType == .video else {
-                    return
+            for index in 0..<fetchResult.count {
+                if Task.isCancelled {
+                    break
                 }
-                snapshotMap[asset.localIdentifier] = asset
-                descriptors.append(Self.makeDescriptor(from: asset))
+                autoreleasepool {
+                    let asset = fetchResult.object(at: index)
+                    guard asset.mediaType == .image || asset.mediaType == .video else {
+                        return
+                    }
+                    snapshotMap[asset.localIdentifier] = asset
+                    descriptors.append(Self.makeFastDescriptor(from: asset))
+                }
             }
+
+            if !Task.isCancelled {
+                self.stateLock.withLock {
+                    self.lastFetchResult = fetchResult
+                    self.assetsByID = snapshotMap
+                }
+            }
+
+            return descriptors
         }
 
-        if !Task.isCancelled {
-            stateLock.withLock {
-                lastFetchResult = fetchResult
-                assetsByID = snapshotMap
-            }
+        return await withTaskCancellationHandler {
+            await fetchTask.value
+        } onCancel: {
+            fetchTask.cancel()
         }
-
-        return descriptors
     }
 
     nonisolated func deleteAssets(localIdentifiers: [String]) async -> BatchDeleteResult {
@@ -231,7 +238,7 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
     }
 
     private func removeContinuation(for token: UUID) {
-        stateLock.withLock {
+        _ = stateLock.withLock {
             changeContinuations.removeValue(forKey: token)
         }
     }
@@ -266,22 +273,10 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
         return ordered
     }
 
-    private static func makeDescriptor(from asset: PHAsset) -> RawAssetDescriptor {
-        let resources = PHAssetResource.assetResources(for: asset).map { resource -> ResourceDescriptor in
-            let contentType = resource.contentType
-            let uti = contentType.identifier
-            let conformsToRAW = contentType.conforms(to: .rawImage) || uti == "com.adobe.raw-image"
-            return ResourceDescriptor(
-                typeRawValue: resource.type.rawValue,
-                typeLabel: PhotoKitErrorMapper.resourceTypeLabel(for: resource.type),
-                filename: resource.filename,
-                utIdentifier: uti,
-                conformsToRAW: conformsToRAW,
-                pixelWidth: resource.pixelWidth,
-                pixelHeight: resource.pixelHeight
-            )
-        }
-
+    /// Fast metadata-only snapshot: intentionally avoids `PHAssetResource.assetResources(for:)`,
+    /// which performs a synchronous XPC query to `photolibraryd` per asset and stalls enumeration
+    /// on large libraries. Resources are inspected lazily per asset inside `PhotoKitSizeMeasurer`.
+    private static func makeFastDescriptor(from asset: PHAsset) -> RawAssetDescriptor {
         let subtypes = asset.mediaSubtypes
         return RawAssetDescriptor(
             id: asset.localIdentifier,
@@ -299,7 +294,7 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
             duration: asset.duration,
             pixelWidth: asset.pixelWidth,
             pixelHeight: asset.pixelHeight,
-            resources: resources
+            resources: []
         )
     }
 }

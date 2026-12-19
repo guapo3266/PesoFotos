@@ -83,9 +83,15 @@ public struct RawAssetDescriptor: Sendable, Identifiable, Hashable {
     }
 
     /// Deterministic order-independent signature derived from resource metadata.
+    /// When `resources` is empty (fast enumeration without `PHAssetResource` XPC calls),
+    /// falls back to a lightweight `v2|` metadata signature from `PHAsset` fields.
     /// Deliberately excludes `PHAssetResource.dataSize` (not used in v1).
     public var resourceSignature: String {
-        Self.computeResourceSignature(for: resources)
+        if resources.isEmpty {
+            let durationMs = duration.isFinite ? Int((duration * 1000).rounded()) : 0
+            return "v2|\(mediaKind.rawValue)|\(pixelWidth)x\(pixelHeight)|\(durationMs)|\(hasAdjustments ? 1 : 0)|\(isLivePhoto ? 1 : 0)|\(originalChoiceIsRAW ? 1 : 0)"
+        }
+        return Self.computeResourceSignature(for: resources)
     }
 
     public static func computeResourceSignature(for resources: [ResourceDescriptor]) -> String {

@@ -35,12 +35,22 @@ public struct DefaultAssetClassifier: AssetClassifying, Sendable {
         descriptor: RawAssetDescriptor,
         measurement: AssetMeasurementResult
     ) -> Bool {
-        measurement.isProRes || isRAW(descriptor: descriptor)
+        measurement.isProRes || isRAW(descriptor: descriptor, measurement: measurement)
     }
 
     /// Detects RAW photos via `originalResourceChoice` or any resource conforming to a RAW UTI
     /// (covers RAW+HEIC pairs stored in `.photo` or `.alternatePhoto`).
     public static func isRAW(descriptor: RawAssetDescriptor) -> Bool {
         descriptor.originalChoiceIsRAW || descriptor.resources.contains(where: \.conformsToRAW)
+    }
+
+    /// Detects RAW photos using both enumeration-time descriptor metadata and lazy measurement-time resources.
+    public static func isRAW(
+        descriptor: RawAssetDescriptor,
+        measurement: AssetMeasurementResult
+    ) -> Bool {
+        isRAW(descriptor: descriptor)
+            || measurement.isRAW
+            || measurement.resources.contains(where: \.conformsToRAW)
     }
 }

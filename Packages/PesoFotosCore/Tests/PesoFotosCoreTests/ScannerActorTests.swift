@@ -107,6 +107,38 @@ private actor MockSizeMeasurer: AssetSizeMeasuring {
     }
 }
 
+private actor GatedSizeMeasurer: AssetSizeMeasuring {
+    private let resultsByID: [String: AssetMeasurementResult]
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var isOpen = false
+
+    init(resultsByID: [String: AssetMeasurementResult] = [:]) {
+        self.resultsByID = resultsByID
+    }
+
+    func measure(descriptor: RawAssetDescriptor) async -> AssetMeasurementResult {
+        if !isOpen {
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
+        }
+        return resultsByID[descriptor.id] ?? AssetMeasurementResult(
+            availability: .local,
+            totalLocalBytes: 100,
+            primaryMethod: descriptor.mediaKind == .video ? .avURLAssetTotalAllocated : .resourceStreamByteCount
+        )
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
+}
+
 @Suite("MediaScannerActor")
 struct ScannerActorTests {
     private let fixedDate = Date(timeIntervalSince1970: 1_750_000_000)
@@ -559,5 +591,146 @@ struct ScannerActorTests {
         let data = try JSONEncoder().encode(record)
         let decoded = try JSONDecoder().decode(CachedAssetRecord.self, from: data)
         #expect(decoded == record)
+    }
+
+    @Test func emptyCacheScanEmitsScanningVideosBeforeAnyMeasurementFinishes() async throws {
+        let descriptors = [
+            RawAssetDescriptor(id: "v1", mediaKind: .video, pixelWidth: 1920, pixelHeight: 1080),
+            RawAssetDescriptor(id: "v2", mediaKind: .video, pixelWidth: 1920, pixelHeight: 1080),
+        ]
+        let measurer = GatedSizeMeasurer()
+        let scanner = MediaScannerActor(
+            library: MockPhotoLibrary(descriptors: descriptors),
+            measurer: measurer,
+            cache: InMemoryScanCacheActor(),
+            batchItemThreshold: 25,
+            batchInterval: .seconds(10),
+            now: { fixedDate }
+        )
+
+        let stream = await scanner.scan(scope: .allMedia)
+        var iterator = stream.makeAsyncIterator()
+
+        let enumerating = try #require(await iterator.next())
+        #expect(enumerating.progress.phase == .enumerating)
+        #expect(enumerating.progress.totalCount == 0)
+
+        let scanningVideos = try #require(await iterator.next())
+        #expect(scanningVideos.progress.phase == .scanningVideos)
+        #expect(scanningVideos.progress.totalCount == 2)
+        #expect(scanningVideos.progress.scannedCount == 0)
+
+        await measurer.open()
+
+        let firstMeasured = try #require(await iterator.next())
+        #expect(firstMeasured.progress.phase == .scanningVideos)
+        #expect(firstMeasured.progress.scannedCount == 1)
+        #expect(firstMeasured.addedOrUpdatedItems.count == 1)
+
+        var lastUpdate = firstMeasured
+        while let next = await iterator.next() {
+            lastUpdate = next
+        }
+        #expect(lastUpdate.progress.phase == .completed)
+        #expect(lastUpdate.progress.scannedCount == 2)
+    }
+
+    @Test func emptyCacheScanTransitionsToScanningPhotosAfterVideos() async throws {
+        let descriptors = [
+            RawAssetDescriptor(id: "v1", mediaKind: .video),
+            RawAssetDescriptor(id: "p1", mediaKind: .photo),
+        ]
+        let scanner = MediaScannerActor(
+            library: MockPhotoLibrary(descriptors: descriptors),
+            measurer: MockSizeMeasurer(resultsByID: [:]),
+            cache: InMemoryScanCacheActor(),
+            batchItemThreshold: 25,
+            batchInterval: .seconds(10),
+            now: { fixedDate }
+        )
+
+        var updates: [ScanUpdate] = []
+        let stream = await scanner.scan(scope: .allMedia)
+        for await update in stream {
+            updates.append(update)
+        }
+
+        let phases = updates.map(\.progress.phase)
+        let firstPhotoTransition = try #require(updates.first(where: { $0.progress.phase == .scanningPhotos }))
+        #expect(firstPhotoTransition.addedOrUpdatedItems.isEmpty)
+        #expect(firstPhotoTransition.progress.scannedCount == 1)
+        #expect(phases.first == .enumerating)
+        #expect(phases.contains(.scanningVideos))
+        #expect(phases.last == .completed)
+    }
+
+    @Test func emptyDescriptorResourcesResolvesRawAndFilenameFromMeasurement() async throws {
+        let rawFromResources = RawAssetDescriptor(id: "p-res", mediaKind: .photo, resources: [])
+        let rawFromBreakdown = RawAssetDescriptor(id: "p-brk", mediaKind: .photo, resources: [])
+        let measurer = MockSizeMeasurer(resultsByID: [
+            "p-res": AssetMeasurementResult(
+                availability: .local,
+                totalLocalBytes: 30_000,
+                primaryMethod: .resourceStreamByteCount,
+                resources: [
+                    ResourceDescriptor(
+                        typeRawValue: 4,
+                        typeLabel: "alternatePhoto",
+                        filename: "IMG_9001.DNG",
+                        utIdentifier: "com.adobe.raw-image",
+                        conformsToRAW: true
+                    ),
+                    ResourceDescriptor(
+                        typeRawValue: 1,
+                        typeLabel: "photo",
+                        filename: "IMG_9001.HEIC",
+                        utIdentifier: "public.heic",
+                        conformsToRAW: false
+                    ),
+                ],
+                isRAW: false
+            ),
+            "p-brk": AssetMeasurementResult(
+                availability: .local,
+                totalLocalBytes: 25_000,
+                primaryMethod: .resourceStreamByteCount,
+                breakdown: [
+                    ResourceSizeBreakdown(
+                        typeLabel: "photo",
+                        filename: "FALLBACK.DNG",
+                        utIdentifier: "com.adobe.raw-image",
+                        localBytes: 25_000,
+                        availability: .local,
+                        method: .resourceStreamByteCount
+                    ),
+                ],
+                resources: [],
+                isRAW: true
+            ),
+        ])
+
+        let scanner = MediaScannerActor(
+            library: MockPhotoLibrary(descriptors: [rawFromResources, rawFromBreakdown]),
+            measurer: measurer,
+            cache: InMemoryScanCacheActor(),
+            batchItemThreshold: 1,
+            now: { fixedDate }
+        )
+
+        var items: [MediaAssetItem] = []
+        let stream = await scanner.scan(scope: .allMedia)
+        for await update in stream {
+            items.append(contentsOf: update.addedOrUpdatedItems)
+        }
+
+        let resItem = try #require(items.first(where: { $0.id == "p-res" }))
+        #expect(resItem.isRAW)
+        #expect(resItem.categories == [.all, .photos, .rawOrProRes])
+        #expect(resItem.filename == "IMG_9001.HEIC")
+
+        let brkItem = try #require(items.first(where: { $0.id == "p-brk" }))
+        #expect(brkItem.isRAW)
+        #expect(brkItem.categories == [.all, .photos, .rawOrProRes])
+        #expect(brkItem.filename == "FALLBACK.DNG")
     }
 }

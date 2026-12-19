@@ -182,4 +182,81 @@ struct ClassifierTests {
                 != RawAssetDescriptor.computeResourceSignature(for: [emptyName])
         )
     }
+
+    @Test func emptyDescriptorResourcesUsesLightweightV2Signature() {
+        let base = RawAssetDescriptor(
+            id: "fast-1",
+            mediaKind: .video,
+            isLivePhoto: false,
+            hasAdjustments: true,
+            originalChoiceIsRAW: false,
+            duration: 12.3456,
+            pixelWidth: 3840,
+            pixelHeight: 2160,
+            resources: []
+        )
+        #expect(base.resourceSignature == "v2|video|3840x2160|12346|1|0|0")
+
+        let resized = RawAssetDescriptor(
+            id: "fast-1",
+            mediaKind: .video,
+            isLivePhoto: false,
+            hasAdjustments: true,
+            originalChoiceIsRAW: false,
+            duration: 12.3456,
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            resources: []
+        )
+        #expect(resized.resourceSignature != base.resourceSignature)
+
+        let nanDuration = RawAssetDescriptor(
+            id: "fast-nan",
+            mediaKind: .photo,
+            duration: .nan,
+            pixelWidth: 4032,
+            pixelHeight: 3024,
+            resources: []
+        )
+        #expect(nanDuration.resourceSignature == "v2|photo|4032x3024|0|0|0|0")
+    }
+
+    @Test func classifiesRawFromMeasurementResourcesAndFlagWhenDescriptorResourcesEmpty() {
+        let descriptor = RawAssetDescriptor(
+            id: "lazy-raw",
+            mediaKind: .photo,
+            originalChoiceIsRAW: false,
+            resources: []
+        )
+        let withRawResource = AssetMeasurementResult(
+            availability: .local,
+            totalLocalBytes: 40_000,
+            primaryMethod: .resourceStreamByteCount,
+            resources: [
+                ResourceDescriptor(
+                    typeRawValue: 4,
+                    typeLabel: "alternatePhoto",
+                    filename: "IMG_42.DNG",
+                    utIdentifier: "com.adobe.raw-image",
+                    conformsToRAW: true,
+                    pixelWidth: 4032,
+                    pixelHeight: 3024
+                ),
+            ],
+            isRAW: false
+        )
+        #expect(classifier.classify(descriptor: descriptor, measurement: withRawResource) == [.all, .photos, .rawOrProRes])
+        #expect(DefaultAssetClassifier.isRAW(descriptor: descriptor, measurement: withRawResource))
+        #expect(!DefaultAssetClassifier.isRAW(descriptor: descriptor))
+
+        let withRawFlagOnly = AssetMeasurementResult(
+            availability: .local,
+            totalLocalBytes: 40_000,
+            primaryMethod: .resourceStreamByteCount,
+            resources: [],
+            isRAW: true
+        )
+        #expect(classifier.classify(descriptor: descriptor, measurement: withRawFlagOnly) == [.all, .photos, .rawOrProRes])
+        #expect(DefaultAssetClassifier.isRAW(descriptor: descriptor, measurement: withRawFlagOnly))
+    }
 }

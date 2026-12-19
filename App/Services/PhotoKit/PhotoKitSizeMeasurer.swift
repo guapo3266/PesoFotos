@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import Photos
+import UniformTypeIdentifiers
 import os
 import PesoFotosCore
 
@@ -53,6 +54,8 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
             let codecInfo = await Self.inspectVideoCodec(in: urlAsset)
 
             let snapshotResources = Self.fetchResources(for: asset)
+            let resourceDescriptors = Self.makeResourceDescriptors(from: snapshotResources)
+            let isRAW = resourceDescriptors.contains(where: \.conformsToRAW)
             let primaryResource = snapshotResources.first { $0.value.type == .video }?.value
             let primaryBreakdown = ResourceSizeBreakdown(
                 typeLabel: PhotoKitErrorMapper.resourceTypeLabel(for: primaryResource?.type ?? .video),
@@ -90,7 +93,9 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
                 breakdown: breakdowns,
                 videoCodecFourCC: codecInfo.fourCC,
                 codecDisplayName: MediaAssetItem.codecDisplayName(forFourCC: codecInfo.fourCC),
-                isProRes: codecInfo.isProRes
+                isProRes: codecInfo.isProRes,
+                resources: resourceDescriptors,
+                isRAW: isRAW
             )
         }
     }
@@ -100,6 +105,9 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
         guard !resources.isEmpty else {
             return Self.unverifiableResult(method: .resourceStreamByteCount)
         }
+
+        let resourceDescriptors = Self.makeResourceDescriptors(from: resources)
+        let isRAW = resourceDescriptors.contains(where: \.conformsToRAW)
 
         var breakdowns: [ResourceSizeBreakdown] = []
         breakdowns.reserveCapacity(resources.count)
@@ -142,7 +150,9 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
             availability: availability,
             totalLocalBytes: max(0, totalLocalBytes),
             primaryMethod: .resourceStreamByteCount,
-            breakdown: breakdowns
+            breakdown: breakdowns,
+            resources: resourceDescriptors,
+            isRAW: isRAW
         )
     }
 
@@ -152,26 +162,40 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
         case unavailable
     }
 
+    private struct ResourceStreamOutcome: Sendable {
+        let availability: LocalAvailability
+        let localBytes: Int64
+    }
+
     private func requestOriginalAVURLAsset(for asset: PHAsset) async -> VideoAssetFetchResult {
         let options = PHVideoRequestOptions()
         options.isNetworkAccessAllowed = false
         options.version = .original
         options.deliveryMode = .highQualityFormat
 
-        let gate = OnceGate()
+        let onceContinuation = OnceContinuation<VideoAssetFetchResult>()
         let requestIDBox = RequestIDBox()
+
+        let watchdog = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .seconds(20))
+            guard !Task.isCancelled else { return }
+            requestIDBox.cancel { id in
+                PHImageManager.default().cancelImageRequest(id)
+            }
+            onceContinuation.resume(returning: .unavailable)
+        }
+        defer { watchdog.cancel() }
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
+                onceContinuation.install(continuation)
                 let requestID = PHImageManager.default().requestAVAsset(
                     forVideo: asset,
                     options: options
                 ) { avAsset, _, info in
-                    guard gate.tryEnter() else { return }
-
                     let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
                     if isCancelled {
-                        continuation.resume(returning: .unavailable)
+                        onceContinuation.resume(returning: .unavailable)
                         return
                     }
 
@@ -179,27 +203,29 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
                     let error = info?[PHImageErrorKey] as? Error
 
                     if isInCloud {
-                        continuation.resume(returning: .cloudOnly)
+                        onceContinuation.resume(returning: .cloudOnly)
                         return
                     }
                     if let error, PhotoKitErrorMapper.isNetworkAccessRequired(error) {
-                        continuation.resume(returning: .cloudOnly)
+                        onceContinuation.resume(returning: .cloudOnly)
                         return
                     }
                     if let urlAsset = avAsset as? AVURLAsset {
-                        continuation.resume(returning: .urlAsset(SendableBox(value: urlAsset)))
+                        onceContinuation.resume(returning: .urlAsset(SendableBox(value: urlAsset)))
                         return
                     }
-                    continuation.resume(returning: .unavailable)
+                    onceContinuation.resume(returning: .unavailable)
                 }
                 requestIDBox.store(requestID) { id in
                     PHImageManager.default().cancelImageRequest(id)
                 }
             }
         } onCancel: {
+            watchdog.cancel()
             requestIDBox.cancel { id in
                 PHImageManager.default().cancelImageRequest(id)
             }
+            onceContinuation.resume(returning: .unavailable)
         }
     }
 
@@ -213,11 +239,22 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
         options.isNetworkAccessAllowed = false
 
         let byteCounter = OSAllocatedUnfairLock<Int64>(initialState: 0)
-        let gate = OnceGate()
+        let onceContinuation = OnceContinuation<ResourceStreamOutcome>()
         let requestIDBox = RequestIDBox()
 
-        let result: (LocalAvailability, Int64) = await withTaskCancellationHandler {
+        let watchdog = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .seconds(90))
+            guard !Task.isCancelled else { return }
+            requestIDBox.cancel { id in
+                PHAssetResourceManager.default().cancelDataRequest(id)
+            }
+            onceContinuation.resume(returning: ResourceStreamOutcome(availability: .unverifiable, localBytes: 0))
+        }
+        defer { watchdog.cancel() }
+
+        let result: ResourceStreamOutcome = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
+                onceContinuation.install(continuation)
                 let requestID = PHAssetResourceManager.default().requestData(
                     for: resource,
                     options: options,
@@ -229,17 +266,16 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
                         }
                     },
                     completionHandler: { error in
-                        guard gate.tryEnter() else { return }
                         if let error {
                             if PhotoKitErrorMapper.isNetworkAccessRequired(error) {
-                                continuation.resume(returning: (.cloudOnly, 0))
+                                onceContinuation.resume(returning: ResourceStreamOutcome(availability: .cloudOnly, localBytes: 0))
                             } else {
-                                continuation.resume(returning: (.unverifiable, 0))
+                                onceContinuation.resume(returning: ResourceStreamOutcome(availability: .unverifiable, localBytes: 0))
                             }
                             return
                         }
                         let totalBytes = byteCounter.withLock { $0 }
-                        continuation.resume(returning: (.local, max(0, totalBytes)))
+                        onceContinuation.resume(returning: ResourceStreamOutcome(availability: .local, localBytes: max(0, totalBytes)))
                     }
                 )
                 requestIDBox.store(requestID) { id in
@@ -247,17 +283,19 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
                 }
             }
         } onCancel: {
+            watchdog.cancel()
             requestIDBox.cancel { id in
                 PHAssetResourceManager.default().cancelDataRequest(id)
             }
+            onceContinuation.resume(returning: ResourceStreamOutcome(availability: .unverifiable, localBytes: 0))
         }
 
         return ResourceSizeBreakdown(
             typeLabel: typeLabel,
             filename: filename,
             utIdentifier: utIdentifier,
-            localBytes: result.1,
-            availability: result.0,
+            localBytes: result.localBytes,
+            availability: result.availability,
             method: .resourceStreamByteCount
         )
     }
@@ -265,6 +303,24 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
     private static func fetchResources(for asset: PHAsset) -> [SendableBox<PHAssetResource>] {
         autoreleasepool {
             PHAssetResource.assetResources(for: asset).map { SendableBox(value: $0) }
+        }
+    }
+
+    private static func makeResourceDescriptors(from resources: [SendableBox<PHAssetResource>]) -> [ResourceDescriptor] {
+        resources.map { boxed in
+            let resource = boxed.value
+            let contentType = resource.contentType
+            let uti = contentType.identifier
+            let conformsToRAW = contentType.conforms(to: .rawImage) || uti == "com.adobe.raw-image"
+            return ResourceDescriptor(
+                typeRawValue: resource.type.rawValue,
+                typeLabel: PhotoKitErrorMapper.resourceTypeLabel(for: resource.type),
+                filename: resource.filename,
+                utIdentifier: uti,
+                conformsToRAW: conformsToRAW,
+                pixelWidth: resource.pixelWidth,
+                pixelHeight: resource.pixelHeight
+            )
         }
     }
 
