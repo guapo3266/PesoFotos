@@ -88,6 +88,90 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
         }
     }
 
+    /// Persistent change history (iOS 16+). Full access only: with limited access the visible set can
+    /// change without history entries, so those launches enumerate.
+    nonisolated func currentChangeToken() async -> Data? {
+        guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else { return nil }
+        let token = PHPhotoLibrary.shared().currentChangeToken
+        return try? NSKeyedArchiver.archivedData(withRootObject: token, requiringSecureCoding: true)
+    }
+
+    nonisolated func fetchChanges(since tokenData: Data) async -> LibraryChangeSet? {
+        guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else { return nil }
+        registerObserverIfNeeded()
+
+        let fetchTask = Task.detached(priority: .userInitiated) { [self] () -> LibraryChangeSet? in
+            guard let token = try? NSKeyedUnarchiver.unarchivedObject(
+                ofClass: PHPersistentChangeToken.self,
+                from: tokenData
+            ) else {
+                return nil
+            }
+
+            let changes: PHPersistentChangeFetchResult
+            do {
+                changes = try PHPhotoLibrary.shared().fetchPersistentChanges(since: token)
+            } catch {
+                // Expired token or history unavailable: the caller falls back to a full enumeration.
+                return nil
+            }
+
+            var touchedIDs = Set<String>()
+            var deletedIDs = Set<String>()
+            for change in changes {
+                guard let details = try? change.changeDetails(for: .asset) else {
+                    return nil
+                }
+                touchedIDs.formUnion(details.insertedLocalIdentifiers)
+                touchedIDs.formUnion(details.updatedLocalIdentifiers)
+                touchedIDs.subtract(details.deletedLocalIdentifiers)
+                deletedIDs.formUnion(details.deletedLocalIdentifiers)
+            }
+
+            let options = PHFetchOptions()
+            options.includeHiddenAssets = false
+            options.includeAllBurstAssets = false
+
+            var upserted: [RawAssetDescriptor] = []
+            var snapshot: [String: PHAsset] = [:]
+            if !touchedIDs.isEmpty {
+                let fetched = PHAsset.fetchAssets(withLocalIdentifiers: Array(touchedIDs), options: options)
+                upserted.reserveCapacity(fetched.count)
+                for index in 0..<fetched.count {
+                    autoreleasepool {
+                        let asset = fetched.object(at: index)
+                        guard asset.mediaType == .image || asset.mediaType == .video else { return }
+                        snapshot[asset.localIdentifier] = asset
+                        upserted.append(Self.makeFastDescriptor(from: asset))
+                    }
+                }
+            }
+            // Touched but no longer fetchable (hidden, deleted later, not photo/video): gone for us.
+            deletedIDs.formUnion(touchedIDs.subtracting(snapshot.keys))
+
+            // Keep library change observation working without iterating every asset: the fetch
+            // result itself is lazy and cheap.
+            let fullFetch = PHAsset.fetchAssets(with: options)
+            self.stateLock.withLock {
+                self.lastFetchResult = fullFetch
+                for (id, asset) in snapshot {
+                    self.assetsByID[id] = asset
+                }
+                for id in deletedIDs {
+                    self.assetsByID.removeValue(forKey: id)
+                }
+            }
+
+            return LibraryChangeSet(upserted: upserted, deletedIDs: deletedIDs)
+        }
+
+        return await withTaskCancellationHandler {
+            await fetchTask.value
+        } onCancel: {
+            fetchTask.cancel()
+        }
+    }
+
     nonisolated func deleteAssets(localIdentifiers: [String]) async -> BatchDeleteResult {
         let uniqueIDs = Self.deduplicatedIDs(localIdentifiers)
         guard !uniqueIDs.isEmpty else {

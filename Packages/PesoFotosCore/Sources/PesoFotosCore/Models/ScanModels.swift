@@ -160,6 +160,28 @@ public struct CachedAssetRecord: Sendable, Codable, Hashable {
     }
 }
 
+/// Library delta since a change token: descriptors of inserted/updated assets and removed IDs.
+public struct LibraryChangeSet: Sendable, Equatable {
+    public let upserted: [RawAssetDescriptor]
+    public let deletedIDs: Set<String>
+
+    public init(upserted: [RawAssetDescriptor] = [], deletedIDs: Set<String> = []) {
+        self.upserted = upserted
+        self.deletedIDs = deletedIDs
+    }
+}
+
+/// Where the last complete scan left the library: lets the next launch ask only for changes.
+public struct ScanAnchor: Sendable, Codable, Equatable {
+    public let token: Data
+    public let scope: ScanScope
+
+    public init(token: Data, scope: ScanScope) {
+        self.token = token
+        self.scope = scope
+    }
+}
+
 public struct FilterStats: Sendable, Equatable, Hashable {
     public let count: Int
     public let totalLocalBytes: Int64

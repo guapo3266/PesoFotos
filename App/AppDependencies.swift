@@ -99,6 +99,16 @@ nonisolated enum MediaFormatting {
         return String(format: "%d:%02d", minutes, secs)
     }
 
+    /// Scan time: "2,4 s" under a minute, "1 min 12 s" above.
+    static func elapsed(_ seconds: TimeInterval) -> String {
+        let clamped = seconds.isFinite ? max(0, seconds) : 0
+        if clamped < 60 {
+            return "\(clamped.formatted(.number.precision(.fractionLength(1)))) s"
+        }
+        let total = Int(clamped.rounded())
+        return "\(total / 60) min \(total % 60) s"
+    }
+
     static func resolution(width: Int, height: Int) -> String? {
         guard width > 0, height > 0 else { return nil }
         return "\(width) × \(height)"

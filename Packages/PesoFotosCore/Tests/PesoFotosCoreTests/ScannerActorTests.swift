@@ -43,6 +43,57 @@ private actor MockPhotoLibrary: PhotoLibraryProviding {
     }
 }
 
+/// Library with a persistent change history: counts full enumerations so tests can prove they were skipped.
+private actor IncrementalMockLibrary: PhotoLibraryProviding {
+    private let descriptors: [RawAssetDescriptor]
+    private let token: Data
+    private let changesByToken: [Data: LibraryChangeSet]
+    private var enumerationCount = 0
+
+    init(
+        descriptors: [RawAssetDescriptor] = [],
+        token: Data,
+        changesByToken: [Data: LibraryChangeSet] = [:]
+    ) {
+        self.descriptors = descriptors
+        self.token = token
+        self.changesByToken = changesByToken
+    }
+
+    nonisolated func authorizationStatus() -> PhotoAuthorizationState {
+        .authorized
+    }
+
+    func requestAuthorization() async -> PhotoAuthorizationState {
+        .authorized
+    }
+
+    func fetchAssetDescriptors() async throws -> [RawAssetDescriptor] {
+        enumerationCount += 1
+        return descriptors
+    }
+
+    func deleteAssets(localIdentifiers: [String]) async -> BatchDeleteResult {
+        BatchDeleteResult(deletedIDs: localIdentifiers)
+    }
+
+    nonisolated func libraryChanges() -> AsyncStream<PhotoLibraryChangeEvent> {
+        AsyncStream { $0.finish() }
+    }
+
+    func currentChangeToken() async -> Data? {
+        token
+    }
+
+    func fetchChanges(since token: Data) async -> LibraryChangeSet? {
+        changesByToken[token]
+    }
+
+    func snapshotEnumerationCount() -> Int {
+        enumerationCount
+    }
+}
+
 private actor MockSizeMeasurer: AssetSizeMeasuring {
     private let resultsByID: [String: AssetMeasurementResult]
     private let delay: Duration?
@@ -471,6 +522,216 @@ struct ScannerActorTests {
         let finalProgress = try #require(updates.last?.progress)
         #expect(finalProgress.skippedCloudCount == 1)
         #expect(!finalProgress.isUsingCachedEstimate)
+    }
+
+    @Test func relaunchUsesChangeHistoryInsteadOfEnumerating() async throws {
+        let oldToken = Data("token-1".utf8)
+        let newToken = Data("token-2".utf8)
+        let keptVideo = makeDescriptor(id: "v-keep", kind: .video)
+        let newPhoto = makeDescriptor(id: "p-new", kind: .photo)
+        let keptItem = MediaAssetItem(
+            id: keptVideo.id,
+            mediaKind: .video,
+            categories: [.all, .videos],
+            localBytes: 5_000,
+            availability: .local,
+            sizeMethod: .resourceMetadataFileSize,
+            measuredAt: fixedDate
+        )
+        let deletedItem = MediaAssetItem(
+            id: "p-deleted",
+            mediaKind: .photo,
+            categories: [.all, .photos],
+            localBytes: 100,
+            availability: .local,
+            sizeMethod: .resourceMetadataFileSize,
+            measuredAt: fixedDate
+        )
+        let cache = InMemoryScanCacheActor(
+            initialRecords: [
+                keptVideo.id: CachedAssetRecord(
+                    id: keptVideo.id,
+                    modificationDate: keptVideo.modificationDate,
+                    resourceSignature: keptVideo.resourceSignature,
+                    measuredAt: fixedDate,
+                    item: keptItem,
+                    availability: .local
+                ),
+                deletedItem.id: CachedAssetRecord(
+                    id: deletedItem.id,
+                    modificationDate: fixedDate,
+                    resourceSignature: "v1|",
+                    measuredAt: fixedDate,
+                    item: deletedItem,
+                    availability: .local
+                ),
+            ],
+            anchor: ScanAnchor(token: oldToken, scope: .allMedia)
+        )
+        let library = IncrementalMockLibrary(
+            token: newToken,
+            changesByToken: [
+                oldToken: LibraryChangeSet(upserted: [newPhoto], deletedIDs: [deletedItem.id]),
+            ]
+        )
+        let measurer = MockSizeMeasurer(resultsByID: [
+            newPhoto.id: AssetMeasurementResult(
+                availability: .local,
+                totalLocalBytes: 300,
+                primaryMethod: .resourceMetadataFileSize
+            ),
+        ])
+        let scanner = MediaScannerActor(
+            library: library,
+            measurer: measurer,
+            cache: cache,
+            batchItemThreshold: 1,
+            now: { fixedDate }
+        )
+
+        var updates: [ScanUpdate] = []
+        let stream = await scanner.scan(scope: .allMedia)
+        for await update in stream {
+            updates.append(update)
+        }
+
+        #expect(await library.snapshotEnumerationCount() == 0)
+        #expect(await measurer.snapshotMeasuredIDs() == [newPhoto.id])
+
+        let removedIDs = updates.reduce(into: Set<String>()) { $0.formUnion($1.removedIDs) }
+        #expect(removedIDs == [deletedItem.id])
+
+        let finalProgress = try #require(updates.last?.progress)
+        #expect(finalProgress.phase == .completed)
+        #expect(finalProgress.totalCount == 2)
+        #expect(finalProgress.scannedCount == 2)
+        #expect(finalProgress.localAssetCount == 2)
+        #expect(finalProgress.accumulatedLocalBytes == 5_300)
+
+        let storedCache = try await cache.loadAll()
+        #expect(storedCache[deletedItem.id] == nil)
+        #expect(storedCache[newPhoto.id]?.item?.localBytes == 300)
+        #expect(await cache.loadAnchor() == ScanAnchor(token: newToken, scope: .allMedia))
+    }
+
+    @Test func unavailableChangeHistoryFallsBackToFullEnumeration() async throws {
+        let video = makeDescriptor(id: "v1", kind: .video)
+        let cachedItem = MediaAssetItem(
+            id: video.id,
+            mediaKind: .video,
+            categories: [.all, .videos],
+            localBytes: 700,
+            availability: .local,
+            sizeMethod: .resourceMetadataFileSize,
+            measuredAt: fixedDate
+        )
+        let cache = InMemoryScanCacheActor(
+            initialRecords: [
+                video.id: CachedAssetRecord(
+                    id: video.id,
+                    modificationDate: video.modificationDate,
+                    resourceSignature: video.resourceSignature,
+                    measuredAt: fixedDate,
+                    item: cachedItem,
+                    availability: .local
+                ),
+            ],
+            anchor: ScanAnchor(token: Data("expired".utf8), scope: .allMedia)
+        )
+        let newToken = Data("fresh".utf8)
+        let library = IncrementalMockLibrary(descriptors: [video], token: newToken)
+        let measurer = MockSizeMeasurer(resultsByID: [:])
+        let scanner = MediaScannerActor(library: library, measurer: measurer, cache: cache, now: { fixedDate })
+
+        let stream = await scanner.scan(scope: .allMedia)
+        for await _ in stream {}
+
+        #expect(await library.snapshotEnumerationCount() == 1)
+        #expect(await measurer.snapshotMeasuredIDs().isEmpty)
+        #expect(await cache.loadAnchor() == ScanAnchor(token: newToken, scope: .allMedia))
+    }
+
+    @Test func forceRescanIgnoresChangeHistory() async throws {
+        let oldToken = Data("token-1".utf8)
+        let video = makeDescriptor(id: "v1", kind: .video)
+        let cachedItem = MediaAssetItem(
+            id: video.id,
+            mediaKind: .video,
+            categories: [.all, .videos],
+            localBytes: 700,
+            availability: .local,
+            sizeMethod: .resourceMetadataFileSize,
+            measuredAt: fixedDate
+        )
+        let cache = InMemoryScanCacheActor(
+            initialRecords: [
+                video.id: CachedAssetRecord(
+                    id: video.id,
+                    modificationDate: video.modificationDate,
+                    resourceSignature: video.resourceSignature,
+                    measuredAt: fixedDate,
+                    item: cachedItem,
+                    availability: .local
+                ),
+            ],
+            anchor: ScanAnchor(token: oldToken, scope: .allMedia)
+        )
+        let library = IncrementalMockLibrary(
+            descriptors: [video],
+            token: Data("token-2".utf8),
+            changesByToken: [oldToken: LibraryChangeSet()]
+        )
+        let measurer = MockSizeMeasurer(resultsByID: [:])
+        let scanner = MediaScannerActor(library: library, measurer: measurer, cache: cache, now: { fixedDate })
+
+        let stream = await scanner.scan(scope: .allMedia, forceRescan: true)
+        for await _ in stream {}
+
+        #expect(await library.snapshotEnumerationCount() == 1)
+        #expect(await measurer.snapshotMeasuredIDs() == [video.id])
+    }
+
+    @Test func unverifiableAssetsClearTheAnchorSoTheyAreRetried() async throws {
+        let video = makeDescriptor(id: "v-broken", kind: .video)
+        let cache = InMemoryScanCacheActor(anchor: ScanAnchor(token: Data("old".utf8), scope: .allMedia))
+        let library = IncrementalMockLibrary(descriptors: [video], token: Data("new".utf8))
+        let measurer = MockSizeMeasurer(resultsByID: [
+            video.id: AssetMeasurementResult(
+                availability: .unverifiable,
+                totalLocalBytes: 0,
+                primaryMethod: .resourceMetadataFileSize
+            ),
+        ])
+        let scanner = MediaScannerActor(library: library, measurer: measurer, cache: cache, now: { fixedDate })
+
+        let stream = await scanner.scan(scope: .allMedia)
+        for await _ in stream {}
+
+        #expect(await cache.loadAnchor() == nil)
+    }
+
+    @Test func measuresProbableHeaviestItemsFirst() async throws {
+        let descriptors = [
+            RawAssetDescriptor(id: "v-short", mediaKind: .video, duration: 5, pixelWidth: 1920, pixelHeight: 1080),
+            RawAssetDescriptor(id: "v-long-4k", mediaKind: .video, duration: 300, pixelWidth: 3840, pixelHeight: 2160),
+            RawAssetDescriptor(id: "v-medium", mediaKind: .video, duration: 60, pixelWidth: 1920, pixelHeight: 1080),
+            RawAssetDescriptor(id: "p-small", mediaKind: .photo, pixelWidth: 1000, pixelHeight: 1000),
+            RawAssetDescriptor(id: "p-raw", mediaKind: .photo, originalChoiceIsRAW: true, pixelWidth: 4000, pixelHeight: 3000),
+        ]
+        let measurer = MockSizeMeasurer(resultsByID: [:])
+        let scanner = MediaScannerActor(
+            library: MockPhotoLibrary(descriptors: descriptors),
+            measurer: measurer,
+            cache: InMemoryScanCacheActor(),
+            videoConcurrency: 1,
+            photoConcurrency: 1,
+            now: { fixedDate }
+        )
+
+        let stream = await scanner.scan(scope: .allMedia)
+        for await _ in stream {}
+
+        #expect(await measurer.snapshotMeasuredIDs() == ["v-long-4k", "v-medium", "v-short", "p-raw", "p-small"])
     }
 
     @Test func forceRescanReverifiesCachedItemsAndRemovesEvicted() async throws {

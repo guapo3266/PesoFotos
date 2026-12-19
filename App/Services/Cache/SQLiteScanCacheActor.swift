@@ -340,7 +340,66 @@ actor SQLiteScanCacheActor: AssetScanCaching {
 
     func clear() async throws {
         try Self.execute("DELETE FROM asset_cache;", on: handle.pointer)
+        try Self.execute("DELETE FROM scan_meta;", on: handle.pointer)
     }
+
+    func loadAnchor() async -> ScanAnchor? {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(
+            handle.pointer,
+            "SELECT value FROM scan_meta WHERE key = ?;",
+            -1,
+            &statement,
+            nil
+        ) == SQLITE_OK, let statement else {
+            return nil
+        }
+        defer { sqlite3_finalize(statement) }
+
+        guard (try? Self.bindText(Self.anchorKey, at: 1, in: statement, db: handle.pointer)) != nil,
+              sqlite3_step(statement) == SQLITE_ROW,
+              let blobPointer = sqlite3_column_blob(statement, 0) else {
+            return nil
+        }
+        let data = Data(bytes: blobPointer, count: Int(sqlite3_column_bytes(statement, 0)))
+        return try? JSONDecoder().decode(ScanAnchor.self, from: data)
+    }
+
+    func saveAnchor(_ anchor: ScanAnchor?) async {
+        guard let anchor, let payload = try? encoder.encode(anchor) else {
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(handle.pointer, "DELETE FROM scan_meta WHERE key = ?;", -1, &statement, nil) == SQLITE_OK,
+                  let statement else {
+                return
+            }
+            defer { sqlite3_finalize(statement) }
+            if (try? Self.bindText(Self.anchorKey, at: 1, in: statement, db: handle.pointer)) != nil {
+                _ = sqlite3_step(statement)
+            }
+            return
+        }
+
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(
+            handle.pointer,
+            "INSERT OR REPLACE INTO scan_meta (key, value) VALUES (?, ?);",
+            -1,
+            &statement,
+            nil
+        ) == SQLITE_OK, let statement else {
+            return
+        }
+        defer { sqlite3_finalize(statement) }
+
+        guard (try? Self.bindText(Self.anchorKey, at: 1, in: statement, db: handle.pointer)) != nil else { return }
+        let bindStatus = payload.withUnsafeBytes { buffer -> Int32 in
+            sqlite3_bind_blob(statement, 2, buffer.baseAddress, Int32(buffer.count), sqliteTransientDestructor)
+        }
+        guard bindStatus == SQLITE_OK else { return }
+        _ = sqlite3_step(statement)
+    }
+
+    nonisolated private static let anchorKey = "scan_anchor"
 
     private static func configureSchema(on db: OpaquePointer) throws {
         try execute("PRAGMA journal_mode=WAL;", on: db)
@@ -355,6 +414,15 @@ actor SQLiteScanCacheActor: AssetScanCaching {
                 measured_at REAL NOT NULL,
                 availability TEXT NOT NULL,
                 item_json BLOB
+            );
+            """,
+            on: db
+        )
+        try execute(
+            """
+            CREATE TABLE IF NOT EXISTS scan_meta (
+                key TEXT PRIMARY KEY NOT NULL,
+                value BLOB NOT NULL
             );
             """,
             on: db

@@ -38,17 +38,39 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
     private func measureVideo(asset: PHAsset, descriptor: RawAssetDescriptor) async -> AssetMeasurementResult {
         let snapshotResources = Self.fetchResources(for: asset)
 
-        // Metadata already says the original lives only in iCloud: skip the AVAsset XPC round trip.
+        // Metadata fast path: sizes and availability straight from the Photos database. AVFoundation
+        // (an XPC round trip plus parsing the movie header) only runs for possible ProRes files.
         if let primary = snapshotResources.first(where: { $0.value.type == .video }),
-           let primaryMetadata = Self.metadataBreakdown(for: primary.value),
-           primaryMetadata.availability == .cloudOnly {
-            if descriptor.hasAdjustments {
-                return await measureResources(snapshotResources)
+           let primaryMetadata = Self.metadataBreakdown(for: primary.value) {
+            if primaryMetadata.availability == .cloudOnly {
+                if descriptor.hasAdjustments {
+                    return await measureResources(snapshotResources)
+                }
+                return AssetMeasurementResult(
+                    availability: .cloudOnly,
+                    totalLocalBytes: 0,
+                    primaryMethod: .resourceMetadataFileSize
+                )
             }
+
+            let base = await measureResources(snapshotResources)
+            guard base.availability.isVisibleLocally,
+                  Self.mightBeProRes(bytes: primaryMetadata.localBytes, duration: descriptor.duration),
+                  !Task.isCancelled,
+                  case .urlAsset(let boxedAsset) = await requestOriginalAVURLAsset(for: asset) else {
+                return base
+            }
+            let codecInfo = await Self.inspectVideoCodec(in: boxedAsset.value)
             return AssetMeasurementResult(
-                availability: .cloudOnly,
-                totalLocalBytes: 0,
-                primaryMethod: .resourceMetadataFileSize
+                availability: base.availability,
+                totalLocalBytes: base.totalLocalBytes,
+                primaryMethod: base.primaryMethod,
+                breakdown: base.breakdown,
+                videoCodecFourCC: codecInfo.fourCC,
+                codecDisplayName: MediaAssetItem.codecDisplayName(forFourCC: codecInfo.fourCC),
+                isProRes: codecInfo.isProRes,
+                resources: base.resources,
+                isRAW: base.isRAW
             )
         }
 
@@ -191,6 +213,15 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
     }
 
     // MARK: - Metadata fast path
+
+    /// iPhone HEVC/H.264 tops out around 55 Mbps (4K60); ProRes starts near 45 Mbps (422 Proxy 1080p)
+    /// and iPhone records 422 HQ at 150+ Mbps. Only files above this rate are opened to read the codec.
+    private static let proResBitrateFloor: Double = 40_000_000
+
+    private static func mightBeProRes(bytes: Int64, duration: TimeInterval) -> Bool {
+        guard duration.isFinite, duration > 0.5 else { return bytes > 0 }
+        return Double(bytes) * 8 / duration >= proResBitrateFloor
+    }
 
     private static let fileSizeKey = "fileSize"
     private static let locallyAvailableKey = "locallyAvailable"

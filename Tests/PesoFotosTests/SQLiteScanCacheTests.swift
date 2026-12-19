@@ -226,6 +226,29 @@ struct SQLiteScanCacheTests {
         }
     }
 
+    @Test("Scan anchor survives reopening, can be cleared, and clear() drops it")
+    func persistsScanAnchor() async throws {
+        let (directory, databaseURL) = makeTempDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let anchor = ScanAnchor(token: Data([0x01, 0x02, 0x03]), scope: .allMedia)
+        do {
+            let cache = try SQLiteScanCacheActor(databaseURL: databaseURL)
+            #expect(await cache.loadAnchor() == nil)
+            await cache.saveAnchor(anchor)
+        }
+
+        let reopened = try SQLiteScanCacheActor(databaseURL: databaseURL)
+        #expect(await reopened.loadAnchor() == anchor)
+
+        await reopened.saveAnchor(nil)
+        #expect(await reopened.loadAnchor() == nil)
+
+        await reopened.saveAnchor(anchor)
+        try await reopened.clear()
+        #expect(await reopened.loadAnchor() == nil)
+    }
+
     @Test("Default database URL targets scan_cache.sqlite")
     func defaultDatabaseURLShape() {
         let url = SQLiteScanCacheActor.defaultDatabaseURL()

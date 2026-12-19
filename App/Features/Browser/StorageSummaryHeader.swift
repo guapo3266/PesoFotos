@@ -63,6 +63,12 @@ struct StorageSummaryHeader: View {
                         Text(phaseLabel)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        if progress.elapsedSeconds > 0 {
+                            Text(MediaFormatting.elapsed(progress.elapsedSeconds))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                                .contentTransition(.numericText())
+                        }
                         Spacer()
                         if progress.totalCount > 0 {
                             Text("\(progress.scannedCount) de \(progress.totalCount)")
@@ -79,6 +85,13 @@ struct StorageSummaryHeader: View {
                 Label(message, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.red)
+            } else if progress.phase == .completed {
+                Label(
+                    "Escaneo completado en \(MediaFormatting.elapsed(progress.elapsedSeconds)) · \(progress.scannedCount) elementos",
+                    systemImage: "checkmark.circle.fill"
+                )
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.green)
             } else if progress.phase == .cancelled {
                 Label("Escaneo cancelado. Se conservan los resultados medidos.", systemImage: "pause.circle")
                     .font(.caption)

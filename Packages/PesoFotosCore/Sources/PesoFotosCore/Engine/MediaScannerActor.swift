@@ -123,23 +123,55 @@ public actor MediaScannerActor {
         }
         continuation.yield(ScanUpdate(progress: progress, addedOrUpdatedItems: previewItems))
 
-        let allDescriptors: [RawAssetDescriptor]
-        do {
-            allDescriptors = try await library.fetchAssetDescriptors()
-        } catch is CancellationError {
-            progress.phase = .cancelled
-            progress.elapsedSeconds = Self.elapsedSeconds(since: scanStart, using: clock)
-            continuation.yield(ScanUpdate(progress: progress))
-            clearActiveTaskIfMatching(scanID: scanID)
-            continuation.finish()
-            return
-        } catch {
-            progress.phase = Task.isCancelled ? .cancelled : .failed(error.localizedDescription)
-            progress.elapsedSeconds = Self.elapsedSeconds(since: scanStart, using: clock)
-            continuation.yield(ScanUpdate(progress: progress))
-            clearActiveTaskIfMatching(scanID: scanID)
-            continuation.finish()
-            return
+        // Taken before reading the library: anything that changes during this scan is reported again
+        // by the change history next time.
+        let changeTokenAtStart = await library.currentChangeToken()
+
+        // Incremental path: after a complete scan, ask Photos only for what changed since then
+        // instead of enumerating every asset again.
+        var changeSet: LibraryChangeSet?
+        if !forceRescan, scope == .allMedia, !cachedRecords.isEmpty,
+           let anchor = await cache.loadAnchor(), anchor.scope == .allMedia {
+            changeSet = await library.fetchChanges(since: anchor.token)
+        }
+
+        let staleIDs: Set<String>
+        let targetDescriptors: [RawAssetDescriptor]
+        var carriedOverRecords: [CachedAssetRecord] = []
+
+        if let changeSet {
+            let upsertedIDs = Set(changeSet.upserted.map(\.id))
+            staleIDs = Set(cachedRecords.keys).intersection(changeSet.deletedIDs.subtracting(upsertedIDs))
+            targetDescriptors = changeSet.upserted.filter { $0.mediaKind == .video }
+                + changeSet.upserted.filter { $0.mediaKind == .photo }
+            carriedOverRecords = cachedRecords.values.filter { record in
+                !staleIDs.contains(record.id) && !upsertedIDs.contains(record.id)
+            }
+        } else {
+            let allDescriptors: [RawAssetDescriptor]
+            do {
+                allDescriptors = try await library.fetchAssetDescriptors()
+            } catch is CancellationError {
+                progress.phase = .cancelled
+                progress.elapsedSeconds = Self.elapsedSeconds(since: scanStart, using: clock)
+                continuation.yield(ScanUpdate(progress: progress))
+                clearActiveTaskIfMatching(scanID: scanID)
+                continuation.finish()
+                return
+            } catch {
+                progress.phase = Task.isCancelled ? .cancelled : .failed(error.localizedDescription)
+                progress.elapsedSeconds = Self.elapsedSeconds(since: scanStart, using: clock)
+                continuation.yield(ScanUpdate(progress: progress))
+                clearActiveTaskIfMatching(scanID: scanID)
+                continuation.finish()
+                return
+            }
+
+            let liveIDs = Set(allDescriptors.map(\.id))
+            staleIDs = Set(cachedRecords.keys).subtracting(liveIDs)
+            let targetVideos = allDescriptors.filter { $0.mediaKind == .video }
+            let targetPhotos = (scope == .videosOnly) ? [] : allDescriptors.filter { $0.mediaKind == .photo }
+            targetDescriptors = targetVideos + targetPhotos
         }
 
         if Task.isCancelled {
@@ -151,16 +183,10 @@ public actor MediaScannerActor {
             return
         }
 
-        let liveIDs = Set(allDescriptors.map(\.id))
-        let staleIDs = Set(cachedRecords.keys).subtracting(liveIDs)
         if !staleIDs.isEmpty {
             try? await cache.delete(ids: staleIDs)
         }
-
-        let targetVideos = allDescriptors.filter { $0.mediaKind == .video }
-        let targetPhotos = (scope == .videosOnly) ? [] : allDescriptors.filter { $0.mediaKind == .photo }
-        let targetDescriptors = targetVideos + targetPhotos
-        progress.totalCount = targetDescriptors.count
+        progress.totalCount = targetDescriptors.count + carriedOverRecords.count
 
         var remainingCachedPreviewIDs: Set<String> = []
         // Shown from cache at launch but no longer matching the library: re-measured, and hidden
@@ -169,6 +195,25 @@ public actor MediaScannerActor {
         var videosToMeasure: [RawAssetDescriptor] = []
         var photosToMeasure: [RawAssetDescriptor] = []
         var hasMatchedCachedItems = false
+
+        // Unchanged since the last complete scan: already on screen from the preview, just count them.
+        for record in carriedOverRecords {
+            progress.scannedCount += 1
+            if record.availability.isVisibleLocally,
+               let item = record.item,
+               item.availability.isVisibleLocally {
+                hasMatchedCachedItems = true
+                progress.isUsingCachedEstimate = true
+                if item.availability == .local {
+                    progress.localAssetCount += 1
+                } else {
+                    progress.partialAssetCount += 1
+                }
+                progress.accumulatedLocalBytes += max(Int64(0), item.localBytes)
+            } else if record.availability == .cloudOnly {
+                progress.skippedCloudCount += 1
+            }
+        }
 
         for descriptor in targetDescriptors {
             if let record = cachedRecords[descriptor.id],
@@ -224,7 +269,13 @@ public actor MediaScannerActor {
             }
         }
 
+        // Probable heaviest first: with "largest first" sorting, the top of the list is final within
+        // the first moments of a long scan instead of filling in at random.
+        videosToMeasure = Self.heaviestFirst(videosToMeasure)
+        photosToMeasure = Self.heaviestFirst(photosToMeasure)
+
         if videosToMeasure.isEmpty && photosToMeasure.isEmpty {
+            await commitAnchor(token: changeTokenAtStart, scope: scope, errorCount: progress.errorCount)
             progress.phase = .completed
             progress.elapsedSeconds = Self.elapsedSeconds(since: scanStart, using: clock)
             continuation.yield(ScanUpdate(progress: progress, removedIDs: staleIDs))
@@ -303,6 +354,7 @@ public actor MediaScannerActor {
                 } else {
                     progress.isUsingCachedEstimate = hasMatchedCachedItems || !stalePreviewIDs.isEmpty
                 }
+                await commitAnchor(token: changeTokenAtStart, scope: scope, errorCount: progress.errorCount)
                 progress.phase = .completed
             }
             progress.elapsedSeconds = Self.elapsedSeconds(since: scanStart, using: clock)
@@ -311,6 +363,17 @@ public actor MediaScannerActor {
 
         clearActiveTaskIfMatching(scanID: scanID)
         continuation.finish()
+    }
+
+    /// Records where this complete scan left the library. Only whole-library scans qualify, and scans
+    /// with unverifiable assets clear the anchor so the next launch enumerates (and retries them).
+    private func commitAnchor(token: Data?, scope: ScanScope, errorCount: Int) async {
+        guard scope == .allMedia else { return }
+        guard let token, errorCount == 0 else {
+            await cache.saveAnchor(nil)
+            return
+        }
+        await cache.saveAnchor(ScanAnchor(token: token, scope: .allMedia))
     }
 
     private struct PhaseOutcome {
@@ -579,6 +642,38 @@ public actor MediaScannerActor {
             }
         }
         return resources.first(where: { !($0.filename ?? "").isEmpty })?.filename
+    }
+
+    /// Metadata-only weight guess (no I/O): pixels × duration for videos, pixels with RAW / Live / edit
+    /// multipliers for photos. Only used for ordering, never shown.
+    static func estimatedWeight(of descriptor: RawAssetDescriptor) -> Double {
+        let pixels = Double(max(1, descriptor.pixelWidth)) * Double(max(1, descriptor.pixelHeight))
+        switch descriptor.mediaKind {
+        case .video:
+            let duration = descriptor.duration.isFinite ? max(0.1, descriptor.duration) : 0.1
+            var weight = pixels * duration
+            if descriptor.isHighFrameRate { weight *= 2 }
+            if descriptor.hasAdjustments { weight *= 1.5 }
+            return weight
+        case .photo:
+            var weight = pixels
+            if descriptor.originalChoiceIsRAW { weight *= 4 }
+            if descriptor.isLivePhoto { weight *= 2 }
+            if descriptor.hasAdjustments { weight *= 1.5 }
+            if descriptor.isScreenshot { weight *= 0.5 }
+            return weight
+        }
+    }
+
+    /// Stable sort by `estimatedWeight`, heaviest first.
+    static func heaviestFirst(_ descriptors: [RawAssetDescriptor]) -> [RawAssetDescriptor] {
+        guard descriptors.count > 1 else { return descriptors }
+        return descriptors.enumerated()
+            .map { (weight: estimatedWeight(of: $0.element), index: $0.offset, descriptor: $0.element) }
+            .sorted { lhs, rhs in
+                lhs.weight != rhs.weight ? lhs.weight > rhs.weight : lhs.index < rhs.index
+            }
+            .map(\.descriptor)
     }
 
     /// Cache hit test. Modification dates are compared with a 1 ms tolerance because the SQLite cache
