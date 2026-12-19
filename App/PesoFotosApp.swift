@@ -40,6 +40,7 @@ struct PesoFotosApp: App {
                 .environment(root.deleteQueueStore)
                 .environment(root.previewStore)
                 .environment(\.thumbnailProvider, root.dependencies.thumbnails)
+                .environment(\.scanDiagnostics, root.dependencies.diagnostics)
                 .onChange(of: scenePhase) { _, newPhase in
                     handleScenePhaseChange(newPhase)
                 }

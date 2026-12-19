@@ -7,7 +7,10 @@ struct BrowserView: View {
     @Environment(DeleteQueueStore.self) private var deleteQueueStore
     @Environment(PreviewStore.self) private var previewStore
 
+    @Environment(\.scanDiagnostics) private var scanDiagnostics
+
     @State private var isPresentingSizeSheet = false
+    @State private var isPresentingDiagnostics = false
     @State private var openQueueAfterSizeSheet = false
 
     var body: some View {
@@ -143,6 +146,11 @@ struct BrowserView: View {
                 )
                 .presentationDetents([.medium, .large])
             }
+            .sheet(isPresented: $isPresentingDiagnostics) {
+                if let scanDiagnostics {
+                    ScanDiagnosticsSheet(runner: scanDiagnostics)
+                }
+            }
             .safeAreaBar(edge: .bottom) {
                 FloatingQueueBar(
                     queuedCount: queueSummary.count,
@@ -233,6 +241,9 @@ struct BrowserView: View {
                 },
                 onClearCacheAndRescan: {
                     browserStore.clearCacheAndRescan()
+                },
+                onRunDiagnostics: scanDiagnostics == nil ? nil : {
+                    isPresentingDiagnostics = true
                 },
                 onToggleVideosOnly: { videosOnly in
                     browserStore.setScanScope(videosOnly ? .videosOnly : .allMedia, restartScan: true)

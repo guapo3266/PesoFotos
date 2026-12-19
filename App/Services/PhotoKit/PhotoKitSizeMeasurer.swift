@@ -218,7 +218,7 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
     /// and iPhone records 422 HQ at 150+ Mbps. Only files above this rate are opened to read the codec.
     private static let proResBitrateFloor: Double = 40_000_000
 
-    private static func mightBeProRes(bytes: Int64, duration: TimeInterval) -> Bool {
+    static func mightBeProRes(bytes: Int64, duration: TimeInterval) -> Bool {
         guard duration.isFinite, duration > 0.5 else { return bytes > 0 }
         return Double(bytes) * 8 / duration >= proResBitrateFloor
     }
@@ -237,7 +237,7 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
 
     /// Reads size + local availability from the Photos database record of the resource.
     /// Returns `nil` when the metadata is unavailable or implausible so the caller streams bytes instead.
-    private static func metadataBreakdown(for resource: PHAssetResource) -> ResourceSizeBreakdown? {
+    static func metadataBreakdown(for resource: PHAssetResource) -> ResourceSizeBreakdown? {
         guard supportsMetadataFastPath else { return nil }
         guard let isLocal = (resource.value(forKey: locallyAvailableKey) as? NSNumber)?.boolValue else {
             return nil
@@ -271,7 +271,7 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
         )
     }
 
-    private enum VideoAssetFetchResult: Sendable {
+    enum VideoAssetFetchResult: Sendable {
         case urlAsset(SendableBox<AVURLAsset>)
         case cloudOnly
         case unavailable
@@ -282,7 +282,7 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
         let localBytes: Int64
     }
 
-    private func requestOriginalAVURLAsset(for asset: PHAsset) async -> VideoAssetFetchResult {
+    func requestOriginalAVURLAsset(for asset: PHAsset) async -> VideoAssetFetchResult {
         let options = PHVideoRequestOptions()
         options.isNetworkAccessAllowed = false
         options.version = .original
@@ -344,7 +344,7 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
         }
     }
 
-    private func measureResourceStreamBytes(_ boxedResource: SendableBox<PHAssetResource>) async -> ResourceSizeBreakdown {
+    func measureResourceStreamBytes(_ boxedResource: SendableBox<PHAssetResource>) async -> ResourceSizeBreakdown {
         let resource = boxedResource.value
         let typeLabel = PhotoKitErrorMapper.resourceTypeLabel(for: resource.type)
         let filename = resource.filename
@@ -415,13 +415,13 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
         )
     }
 
-    private static func fetchResources(for asset: PHAsset) -> [SendableBox<PHAssetResource>] {
+    static func fetchResources(for asset: PHAsset) -> [SendableBox<PHAssetResource>] {
         autoreleasepool {
             PHAssetResource.assetResources(for: asset).map { SendableBox(value: $0) }
         }
     }
 
-    private static func makeResourceDescriptors(from resources: [SendableBox<PHAssetResource>]) -> [ResourceDescriptor] {
+    static func makeResourceDescriptors(from resources: [SendableBox<PHAssetResource>]) -> [ResourceDescriptor] {
         resources.map { boxed in
             let resource = boxed.value
             let contentType = resource.contentType
@@ -460,7 +460,7 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
         return (0, .avURLAssetFileSize)
     }
 
-    private static func inspectVideoCodec(in urlAsset: AVURLAsset) async -> (fourCC: String?, isProRes: Bool) {
+    static func inspectVideoCodec(in urlAsset: AVURLAsset) async -> (fourCC: String?, isProRes: Bool) {
         do {
             let tracks = try await urlAsset.loadTracks(withMediaType: .video)
             guard let videoTrack = tracks.first else {

@@ -15,6 +15,7 @@ struct StorageSummaryHeader: View {
     let onCancelScan: () -> Void
     let onRescan: () -> Void
     let onClearCacheAndRescan: () -> Void
+    let onRunDiagnostics: (() -> Void)?
     let onToggleVideosOnly: (Bool) -> Void
     let onDismissRefreshNotice: () -> Void
 
@@ -186,16 +187,21 @@ struct StorageSummaryHeader: View {
         .padding(14)
         .background(.secondary.opacity(0.08), in: .rect(cornerRadius: 16))
         .confirmationDialog(
-            "¿Medir todo desde cero?",
+            "Prueba de velocidad",
             isPresented: $isConfirmingColdStart,
             titleVisibility: .visible
         ) {
-            Button("Borrar caché y medir", role: .destructive) {
+            Button("Borrar caché y medir desde cero", role: .destructive) {
                 onClearCacheAndRescan()
+            }
+            if let onRunDiagnostics {
+                Button("Diagnóstico (no borra nada)") {
+                    onRunDiagnostics()
+                }
             }
             Button("Cancelar", role: .cancel) {}
         } message: {
-            Text("Se olvidan las mediciones guardadas y se analiza la fototeca completa como en el primer uso, para ver cuánto tarda. No se borra ninguna foto ni video.")
+            Text("«Desde cero» olvida las mediciones guardadas y analiza toda la fototeca como en el primer uso. El diagnóstico cronometra cada paso con una muestra. Ninguno borra fotos ni videos.")
         }
     }
 

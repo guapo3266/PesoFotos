@@ -11,6 +11,7 @@ struct AppDependencies {
     let thumbnails: any ThumbnailProviding
     let previewMedia: any PreviewMediaProviding
     let limitedPickerPresenter: any LimitedLibraryPickerPresenting
+    let diagnostics: ScanDiagnosticsRunner?
 
     @MainActor
     static func live() -> AppDependencies {
@@ -39,13 +40,15 @@ struct AppDependencies {
         let thumbnails = ThumbnailService(libraryAdapter: libraryAdapter)
         let previewMedia = PreviewMediaService(libraryAdapter: libraryAdapter)
         let limitedPickerPresenter = LimitedLibraryPickerPresenter()
+        let diagnostics = ScanDiagnosticsRunner(adapter: libraryAdapter, measurer: measurer, cache: cache)
 
         return AppDependencies(
             library: libraryAdapter,
             scanner: scanner,
             thumbnails: thumbnails,
             previewMedia: previewMedia,
-            limitedPickerPresenter: limitedPickerPresenter
+            limitedPickerPresenter: limitedPickerPresenter,
+            diagnostics: diagnostics
         )
     }
 
@@ -66,7 +69,8 @@ struct AppDependencies {
             scanner: scanner,
             thumbnails: NoopThumbnailProvider(),
             previewMedia: NoopPreviewMediaProvider(),
-            limitedPickerPresenter: NoopLimitedLibraryPickerPresenter()
+            limitedPickerPresenter: NoopLimitedLibraryPickerPresenter(),
+            diagnostics: nil
         )
     }
 }
@@ -75,10 +79,19 @@ private struct ThumbnailProviderKey: EnvironmentKey {
     static let defaultValue: (any ThumbnailProviding)? = nil
 }
 
+private struct ScanDiagnosticsKey: EnvironmentKey {
+    static let defaultValue: ScanDiagnosticsRunner? = nil
+}
+
 extension EnvironmentValues {
     var thumbnailProvider: (any ThumbnailProviding)? {
         get { self[ThumbnailProviderKey.self] }
         set { self[ThumbnailProviderKey.self] = newValue }
+    }
+
+    var scanDiagnostics: ScanDiagnosticsRunner? {
+        get { self[ScanDiagnosticsKey.self] }
+        set { self[ScanDiagnosticsKey.self] = newValue }
     }
 }
 
