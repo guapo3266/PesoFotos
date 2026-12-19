@@ -1,0 +1,563 @@
+import Foundation
+import PesoFotosCore
+import Testing
+
+private struct MockLibraryError: Error, Sendable {}
+
+private actor MockPhotoLibrary: PhotoLibraryProviding {
+    private let descriptors: [RawAssetDescriptor]
+    private let fetchError: MockLibraryError?
+    private let status: PhotoAuthorizationState
+
+    init(
+        descriptors: [RawAssetDescriptor] = [],
+        fetchError: MockLibraryError? = nil,
+        status: PhotoAuthorizationState = .authorized
+    ) {
+        self.descriptors = descriptors
+        self.fetchError = fetchError
+        self.status = status
+    }
+
+    nonisolated func authorizationStatus() -> PhotoAuthorizationState {
+        status
+    }
+
+    func requestAuthorization() async -> PhotoAuthorizationState {
+        status
+    }
+
+    func fetchAssetDescriptors() async throws -> [RawAssetDescriptor] {
+        if let fetchError {
+            throw fetchError
+        }
+        return descriptors
+    }
+
+    func deleteAssets(localIdentifiers: [String]) async -> BatchDeleteResult {
+        BatchDeleteResult(deletedIDs: localIdentifiers)
+    }
+
+    nonisolated func libraryChanges() -> AsyncStream<PhotoLibraryChangeEvent> {
+        AsyncStream { $0.finish() }
+    }
+}
+
+private actor MockSizeMeasurer: AssetSizeMeasuring {
+    private let resultsByID: [String: AssetMeasurementResult]
+    private let delay: Duration?
+    private var activeCount = 0
+    private var maxObservedConcurrency = 0
+    private var measuredIDs: [String] = []
+    private var completedCount = 0
+    private var firstCompletionWaiter: CheckedContinuation<Void, Never>?
+
+    init(
+        resultsByID: [String: AssetMeasurementResult],
+        delay: Duration? = nil
+    ) {
+        self.resultsByID = resultsByID
+        self.delay = delay
+    }
+
+    func measure(descriptor: RawAssetDescriptor) async -> AssetMeasurementResult {
+        activeCount += 1
+        maxObservedConcurrency = max(maxObservedConcurrency, activeCount)
+        measuredIDs.append(descriptor.id)
+        defer { activeCount -= 1 }
+
+        if let delay {
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return AssetMeasurementResult(
+                    availability: .unverifiable,
+                    totalLocalBytes: 0,
+                    primaryMethod: descriptor.mediaKind == .video ? .avURLAssetTotalAllocated : .resourceStreamByteCount
+                )
+            }
+        }
+
+        let result = resultsByID[descriptor.id] ?? AssetMeasurementResult(
+            availability: .local,
+            totalLocalBytes: 100,
+            primaryMethod: descriptor.mediaKind == .video ? .avURLAssetTotalAllocated : .resourceStreamByteCount
+        )
+        completedCount += 1
+        if let waiter = firstCompletionWaiter {
+            firstCompletionWaiter = nil
+            waiter.resume()
+        }
+        return result
+    }
+
+    func waitUntilFirstCompletion() async {
+        if completedCount > 0 { return }
+        await withCheckedContinuation { continuation in
+            firstCompletionWaiter = continuation
+        }
+    }
+
+    func snapshotMeasuredIDs() -> [String] {
+        measuredIDs
+    }
+
+    func snapshotMaxConcurrency() -> Int {
+        maxObservedConcurrency
+    }
+}
+
+@Suite("MediaScannerActor")
+struct ScannerActorTests {
+    private let fixedDate = Date(timeIntervalSince1970: 1_750_000_000)
+
+    private func makeDescriptor(
+        id: String,
+        kind: MediaKind,
+        modOffset: TimeInterval = 0,
+        filename: String? = nil
+    ) -> RawAssetDescriptor {
+        let resource = ResourceDescriptor(
+            typeRawValue: kind == .video ? 2 : 1,
+            typeLabel: kind == .video ? "video" : "photo",
+            filename: filename ?? "\(id).\(kind == .video ? "MOV" : "HEIC")",
+            utIdentifier: kind == .video ? "com.apple.quicktime-movie" : "public.heic",
+            conformsToRAW: false,
+            pixelWidth: 1000,
+            pixelHeight: 1000
+        )
+        return RawAssetDescriptor(
+            id: id,
+            mediaKind: kind,
+            modificationDate: fixedDate.addingTimeInterval(modOffset),
+            resources: [resource]
+        )
+    }
+
+    @Test func scansVideosBeforePhotosAndFiltersCloudAndErrors() async throws {
+        let descriptors = [
+            makeDescriptor(id: "p-local", kind: .photo),
+            makeDescriptor(id: "v-local", kind: .video),
+            makeDescriptor(id: "p-partial", kind: .photo),
+            makeDescriptor(id: "v-cloud", kind: .video),
+            makeDescriptor(id: "p-err", kind: .photo),
+        ]
+        let results: [String: AssetMeasurementResult] = [
+            "v-local": AssetMeasurementResult(
+                availability: .local,
+                totalLocalBytes: 1_000,
+                primaryMethod: .avURLAssetTotalAllocated,
+                videoCodecFourCC: "apch",
+                isProRes: true
+            ),
+            "v-cloud": AssetMeasurementResult(
+                availability: .cloudOnly,
+                totalLocalBytes: 9_999,
+                primaryMethod: .avURLAssetTotalAllocated
+            ),
+            "p-local": AssetMeasurementResult(
+                availability: .local,
+                totalLocalBytes: 200,
+                primaryMethod: .resourceStreamByteCount
+            ),
+            "p-partial": AssetMeasurementResult(
+                availability: .partialLocal,
+                totalLocalBytes: 150,
+                primaryMethod: .resourceStreamByteCount
+            ),
+            "p-err": AssetMeasurementResult(
+                availability: .unverifiable,
+                totalLocalBytes: 500,
+                primaryMethod: .resourceStreamByteCount
+            ),
+        ]
+
+        let cache = InMemoryScanCacheActor()
+        let measurer = MockSizeMeasurer(resultsByID: results)
+        let scanner = MediaScannerActor(
+            library: MockPhotoLibrary(descriptors: descriptors),
+            measurer: measurer,
+            cache: cache,
+            batchItemThreshold: 1,
+            now: { fixedDate }
+        )
+
+        var updates: [ScanUpdate] = []
+        let stream = await scanner.scan(scope: .allMedia)
+        for await update in stream {
+            updates.append(update)
+        }
+
+        let phaseSequence = updates.map(\.progress.phase)
+        let firstVideoIndex = try #require(phaseSequence.firstIndex(of: .scanningVideos))
+        let firstPhotoIndex = try #require(phaseSequence.firstIndex(of: .scanningPhotos))
+        #expect(phaseSequence.first == .enumerating)
+        #expect(firstVideoIndex < firstPhotoIndex)
+        #expect(phaseSequence.last == .completed)
+
+        let emittedItems = updates.flatMap(\.addedOrUpdatedItems)
+        #expect(Set(emittedItems.map(\.id)) == ["v-local", "p-local", "p-partial"])
+
+        let finalProgress = try #require(updates.last?.progress)
+        #expect(finalProgress.totalCount == 5)
+        #expect(finalProgress.scannedCount == 5)
+        #expect(finalProgress.localAssetCount == 2)
+        #expect(finalProgress.partialAssetCount == 1)
+        #expect(finalProgress.skippedCloudCount == 1)
+        #expect(finalProgress.errorCount == 1)
+        #expect(finalProgress.accumulatedLocalBytes == 1_350)
+        #expect(!finalProgress.isUsingCachedEstimate)
+
+        let proResVideo = try #require(emittedItems.first(where: { $0.id == "v-local" }))
+        #expect(proResVideo.categories.contains(.videos))
+        #expect(proResVideo.categories.contains(.rawOrProRes))
+        #expect(proResVideo.codecDisplayName == "ProRes 422 HQ")
+        #expect(!proResVideo.isFromCache)
+
+        let cached = try await cache.loadAll()
+        #expect(cached["v-local"]?.availability == .local)
+        #expect(cached["p-partial"]?.availability == .partialLocal)
+        #expect(cached["v-cloud"]?.availability == .cloudOnly)
+        #expect(cached["v-cloud"]?.item == nil)
+        #expect(cached["p-err"] == nil)
+    }
+
+    @Test func warmStartsFromCacheAndPrunesStaleIDs() async throws {
+        let cachedVideo = makeDescriptor(id: "v-cached", kind: .video)
+        let changedPhoto = makeDescriptor(id: "p-changed", kind: .photo, modOffset: 60)
+        let cachedCloudPhoto = makeDescriptor(id: "p-cloud", kind: .photo)
+        let stalePhotoID = "p-stale"
+
+        let cachedVideoItem = MediaAssetItem(
+            id: cachedVideo.id,
+            mediaKind: .video,
+            categories: [.all, .videos],
+            localBytes: 2_000,
+            availability: .local,
+            sizeMethod: .avURLAssetTotalAllocated,
+            isFromCache: false,
+            measuredAt: fixedDate.addingTimeInterval(-300)
+        )
+        let cachedChangedItem = MediaAssetItem(
+            id: changedPhoto.id,
+            mediaKind: .photo,
+            categories: [.all, .photos],
+            localBytes: 100,
+            availability: .local,
+            sizeMethod: .resourceStreamByteCount,
+            isFromCache: false,
+            measuredAt: fixedDate.addingTimeInterval(-300)
+        )
+
+        let cache = InMemoryScanCacheActor(initialRecords: [
+            cachedVideo.id: CachedAssetRecord(
+                id: cachedVideo.id,
+                modificationDate: cachedVideo.modificationDate,
+                resourceSignature: cachedVideo.resourceSignature,
+                measuredAt: cachedVideoItem.measuredAt,
+                item: cachedVideoItem,
+                availability: .local
+            ),
+            changedPhoto.id: CachedAssetRecord(
+                id: changedPhoto.id,
+                modificationDate: fixedDate, // mismatch with modOffset 60
+                resourceSignature: changedPhoto.resourceSignature,
+                measuredAt: cachedChangedItem.measuredAt,
+                item: cachedChangedItem,
+                availability: .local
+            ),
+            cachedCloudPhoto.id: CachedAssetRecord(
+                id: cachedCloudPhoto.id,
+                modificationDate: cachedCloudPhoto.modificationDate,
+                resourceSignature: cachedCloudPhoto.resourceSignature,
+                measuredAt: fixedDate.addingTimeInterval(-300),
+                item: nil,
+                availability: .cloudOnly
+            ),
+            stalePhotoID: CachedAssetRecord(
+                id: stalePhotoID,
+                modificationDate: fixedDate,
+                resourceSignature: "v1|",
+                measuredAt: fixedDate.addingTimeInterval(-300),
+                item: nil,
+                availability: .cloudOnly
+            ),
+        ])
+
+        let measurer = MockSizeMeasurer(resultsByID: [
+            changedPhoto.id: AssetMeasurementResult(
+                availability: .local,
+                totalLocalBytes: 450,
+                primaryMethod: .resourceStreamByteCount
+            ),
+        ])
+
+        let scanner = MediaScannerActor(
+            library: MockPhotoLibrary(descriptors: [cachedVideo, changedPhoto, cachedCloudPhoto]),
+            measurer: measurer,
+            cache: cache,
+            batchItemThreshold: 1,
+            now: { fixedDate }
+        )
+
+        var updates: [ScanUpdate] = []
+        let stream = await scanner.scan(scope: .allMedia)
+        for await update in stream {
+            updates.append(update)
+        }
+
+        let measured = await measurer.snapshotMeasuredIDs()
+        #expect(measured == [changedPhoto.id])
+
+        let allRemoved = updates.reduce(into: Set<String>()) { $0.formUnion($1.removedIDs) }
+        #expect(allRemoved == [stalePhotoID])
+
+        let emittedItems = updates.flatMap(\.addedOrUpdatedItems)
+        let emittedCached = try #require(emittedItems.first(where: { $0.id == cachedVideo.id }))
+        #expect(emittedCached.isFromCache)
+
+        let emittedChanged = try #require(emittedItems.first(where: { $0.id == changedPhoto.id }))
+        #expect(!emittedChanged.isFromCache)
+        #expect(emittedChanged.localBytes == 450)
+
+        let finalProgress = try #require(updates.last?.progress)
+        #expect(finalProgress.phase == .completed)
+        #expect(finalProgress.scannedCount == 3)
+        #expect(finalProgress.localAssetCount == 2)
+        #expect(finalProgress.skippedCloudCount == 1)
+        #expect(finalProgress.accumulatedLocalBytes == 2_450)
+        #expect(finalProgress.isUsingCachedEstimate)
+
+        let updatedCache = try await cache.loadAll()
+        #expect(updatedCache[stalePhotoID] == nil)
+        #expect(updatedCache[changedPhoto.id]?.item?.localBytes == 450)
+    }
+
+    @Test func forceRescanReverifiesCachedItemsAndRemovesEvicted() async throws {
+        let video = makeDescriptor(id: "v-evicted", kind: .video)
+        let cachedItem = MediaAssetItem(
+            id: video.id,
+            mediaKind: .video,
+            categories: [.all, .videos],
+            localBytes: 5_000,
+            availability: .local,
+            sizeMethod: .avURLAssetTotalAllocated,
+            measuredAt: fixedDate.addingTimeInterval(-60)
+        )
+        let cache = InMemoryScanCacheActor(initialRecords: [
+            video.id: CachedAssetRecord(
+                id: video.id,
+                modificationDate: video.modificationDate,
+                resourceSignature: video.resourceSignature,
+                measuredAt: cachedItem.measuredAt,
+                item: cachedItem,
+                availability: .local
+            ),
+        ])
+        let measurer = MockSizeMeasurer(resultsByID: [
+            video.id: AssetMeasurementResult(
+                availability: .cloudOnly,
+                totalLocalBytes: 0,
+                primaryMethod: .avURLAssetTotalAllocated
+            ),
+        ])
+        let scanner = MediaScannerActor(
+            library: MockPhotoLibrary(descriptors: [video]),
+            measurer: measurer,
+            cache: cache,
+            batchItemThreshold: 1,
+            now: { fixedDate }
+        )
+
+        var updates: [ScanUpdate] = []
+        let stream = await scanner.scan(scope: .allMedia, forceRescan: true)
+        for await update in stream {
+            updates.append(update)
+        }
+
+        let measured = await measurer.snapshotMeasuredIDs()
+        #expect(measured == [video.id])
+
+        let warmStartItem = try #require(updates.flatMap(\.addedOrUpdatedItems).first(where: { $0.id == video.id }))
+        #expect(warmStartItem.isFromCache)
+
+        let removedIDs = updates.reduce(into: Set<String>()) { $0.formUnion($1.removedIDs) }
+        #expect(removedIDs.contains(video.id))
+
+        let finalProgress = try #require(updates.last?.progress)
+        #expect(finalProgress.phase == .completed)
+        #expect(finalProgress.skippedCloudCount == 1)
+        #expect(finalProgress.localAssetCount == 0)
+        #expect(!finalProgress.isUsingCachedEstimate)
+
+        let finalCache = try await cache.loadAll()
+        #expect(finalCache[video.id]?.availability == .cloudOnly)
+        #expect(finalCache[video.id]?.item == nil)
+    }
+
+    @Test func videosOnlyScopeSkipsPhotosAndPreservesCachedPhotos() async throws {
+        let video = makeDescriptor(id: "v1", kind: .video)
+        let photo = makeDescriptor(id: "p1", kind: .photo)
+        let photoItem = MediaAssetItem(
+            id: photo.id,
+            mediaKind: .photo,
+            categories: [.all, .photos],
+            localBytes: 300,
+            availability: .local,
+            sizeMethod: .resourceStreamByteCount,
+            measuredAt: fixedDate
+        )
+        let cache = InMemoryScanCacheActor(initialRecords: [
+            photo.id: CachedAssetRecord(
+                id: photo.id,
+                modificationDate: photo.modificationDate,
+                resourceSignature: photo.resourceSignature,
+                measuredAt: fixedDate,
+                item: photoItem,
+                availability: .local
+            ),
+        ])
+        let measurer = MockSizeMeasurer(resultsByID: [
+            video.id: AssetMeasurementResult(
+                availability: .local,
+                totalLocalBytes: 1_200,
+                primaryMethod: .avURLAssetTotalAllocated
+            ),
+        ])
+        let scanner = MediaScannerActor(
+            library: MockPhotoLibrary(descriptors: [video, photo]),
+            measurer: measurer,
+            cache: cache,
+            batchItemThreshold: 1,
+            now: { fixedDate }
+        )
+
+        var updates: [ScanUpdate] = []
+        let stream = await scanner.scan(scope: .videosOnly)
+        for await update in stream {
+            updates.append(update)
+        }
+
+        let measured = await measurer.snapshotMeasuredIDs()
+        #expect(measured == [video.id])
+
+        let emittedIDs = Set(updates.flatMap(\.addedOrUpdatedItems).map(\.id))
+        #expect(emittedIDs == [video.id])
+        #expect(!updates.contains(where: { $0.progress.phase == .scanningPhotos }))
+
+        let storedCache = try await cache.loadAll()
+        #expect(storedCache[photo.id] != nil)
+        #expect(storedCache[video.id] != nil)
+    }
+
+    @Test func respectsBoundedConcurrency() async throws {
+        let videos = (0..<10).map { makeDescriptor(id: "v-\($0)", kind: .video) }
+        let measurer = MockSizeMeasurer(resultsByID: [:], delay: .milliseconds(25))
+        let scanner = MediaScannerActor(
+            library: MockPhotoLibrary(descriptors: videos),
+            measurer: measurer,
+            cache: InMemoryScanCacheActor(),
+            videoConcurrency: 4,
+            photoConcurrency: 3,
+            batchItemThreshold: 25
+        )
+
+        let stream = await scanner.scan(scope: .videosOnly)
+        for await _ in stream {}
+
+        let peak = await measurer.snapshotMaxConcurrency()
+        #expect(peak <= 4)
+        #expect(peak >= 1)
+    }
+
+    @Test func cancelsCleanlyAndFlushesPendingCache() async throws {
+        let videos = (0..<20).map { makeDescriptor(id: "v-\($0)", kind: .video) }
+        let cache = InMemoryScanCacheActor()
+        let measurer = MockSizeMeasurer(resultsByID: [:], delay: .milliseconds(60))
+        let scanner = MediaScannerActor(
+            library: MockPhotoLibrary(descriptors: videos),
+            measurer: measurer,
+            cache: cache,
+            videoConcurrency: 2,
+            batchItemThreshold: 25,
+            batchInterval: .seconds(10)
+        )
+
+        let stream = await scanner.scan(scope: .videosOnly)
+        let cancelTask = Task {
+            await measurer.waitUntilFirstCompletion()
+            await scanner.cancel()
+        }
+
+        var lastPhase: ScanPhase?
+        for await update in stream {
+            lastPhase = update.progress.phase
+        }
+        await cancelTask.value
+
+        #expect(lastPhase == .cancelled)
+        let cached = try await cache.loadAll()
+        #expect(cached.count >= 1)
+        #expect(cached.count < videos.count)
+    }
+
+    @Test func reportsFailureWhenLibraryFetchThrows() async throws {
+        let scanner = MediaScannerActor(
+            library: MockPhotoLibrary(fetchError: MockLibraryError()),
+            measurer: MockSizeMeasurer(resultsByID: [:]),
+            cache: InMemoryScanCacheActor()
+        )
+
+        var phases: [ScanPhase] = []
+        let stream = await scanner.scan(scope: .allMedia)
+        for await update in stream {
+            phases.append(update.progress.phase)
+        }
+
+        #expect(phases.first == .enumerating)
+        if case .failed = phases.last {
+            #expect(true)
+        } else {
+            Issue.record("Expected final phase .failed, got \(String(describing: phases.last))")
+        }
+    }
+
+    @Test func cachedAssetRecordRoundTripsThroughJSON() throws {
+        let item = MediaAssetItem(
+            id: "roundtrip-1",
+            mediaKind: .video,
+            categories: [.all, .videos, .rawOrProRes],
+            localBytes: 42_000,
+            availability: .partialLocal,
+            sizeMethod: .avURLAssetTotalAllocated,
+            isFromCache: true,
+            measuredAt: fixedDate,
+            resourceBreakdown: [
+                ResourceSizeBreakdown(
+                    typeLabel: "video",
+                    filename: "CLIP.MOV",
+                    utIdentifier: "com.apple.quicktime-movie",
+                    localBytes: 42_000,
+                    availability: .partialLocal,
+                    method: .avURLAssetTotalAllocated
+                ),
+            ],
+            filename: "CLIP.MOV",
+            videoCodecFourCC: "apch",
+            codecDisplayName: "ProRes 422 HQ",
+            isProRes: true
+        )
+        let record = CachedAssetRecord(
+            id: item.id,
+            modificationDate: fixedDate,
+            resourceSignature: "v1|2,1:8:CLIP.MOV,25:com.apple.quicktime-movie,0x0",
+            measuredAt: fixedDate,
+            item: item,
+            availability: .partialLocal
+        )
+
+        let data = try JSONEncoder().encode(record)
+        let decoded = try JSONDecoder().decode(CachedAssetRecord.self, from: data)
+        #expect(decoded == record)
+    }
+}

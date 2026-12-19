@@ -1,0 +1,140 @@
+workflows:
+  ios-debug-ci:
+    name: PesoFotos CI + Unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: "27.2"
+      vars:
+        BUNDLE_ID: "com.ejemplo.pesofotos"
+        XCODE_PROJECT: "PesoFotos.xcodeproj"
+        XCODE_SCHEME: "PesoFotos"
+    triggering:
+      events:
+        - push
+        - pull_request
+      branch_patterns:
+        - pattern: "main"
+          include: true
+    scripts:
+      - name: Check toolchain & install XcodeGen / xcresultparser
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun simctl list runtimes
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          command -v xcresultparser >/dev/null 2>&1 || brew install xcresultparser
+          xcodegen --version
+      - name: Generate Xcode project
+        script: |
+          set -euo pipefail
+          xcodegen generate
+          plutil -p Config/Info.plist | grep -q "UIApplicationSceneManifest"
+      - name: Run iOS 27 Simulator tests
+        script: |
+          set -euo pipefail
+          rm -rf build/ios/test
+          mkdir -p build/ios/test
+          SIM_UDID="$(bash scripts/ci-pick-sim.sh)"
+          echo "Using simulator UDID: $SIM_UDID"
+          set +e
+          xcodebuild test \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath build/dd-sim \
+            -resultBundlePath build/ios/test/TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+          TEST_EXIT=$?
+          set -e
+          if [ -d build/ios/test/TestResults.xcresult ]; then
+            xcresultparser -o junit build/ios/test/TestResults.xcresult > build/ios/test/junit.xml
+          fi
+          exit "$TEST_EXIT"
+        test_report: build/ios/test/junit.xml
+      - name: Build unsigned IPA (Sideloadly)
+        script: |
+          set -euo pipefail
+          rm -rf build/ios/ipa Payload
+          mkdir -p build/ios/ipa
+          xcodebuild \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/dd-ios \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+          APP_PATH="build/dd-ios/Build/Products/Release-iphoneos/PesoFotos.app"
+          test -d "$APP_PATH"
+          plutil -p "$APP_PATH/Info.plist" | grep -q "UIApplicationSceneManifest"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry build/ios/ipa/PesoFotos-unsigned.ipa Payload
+          rm -rf Payload
+          ls -lh build/ios/ipa/PesoFotos-unsigned.ipa
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - build/ios/test/*.xcresult
+      - build/ios/test/junit.xml
+
+  ios-release-testflight:
+    name: PesoFotos Signed Release (TestFlight)
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    environment:
+      xcode: "27.2"
+      ios_signing:
+        distribution_type: app_store
+        bundle_identifier: com.ejemplo.pesofotos
+      groups:
+        - app_store_credentials
+      vars:
+        BUNDLE_ID: "com.ejemplo.pesofotos"
+        XCODE_PROJECT: "PesoFotos.xcodeproj"
+        XCODE_SCHEME: "PesoFotos"
+        APP_STORE_APPLE_ID: "REPLACE_WITH_NUMERIC_APPLE_ID"
+    triggering:
+      events:
+        - tag
+      tag_patterns:
+        - pattern: "v*"
+          include: true
+    scripts:
+      - name: Install XcodeGen & generate project
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+      - name: Set up code signing
+        script: |
+          set -euo pipefail
+          keychain initialize
+          app-store-connect fetch-signing-files "$BUNDLE_ID" --type IOS_APP_STORE
+          keychain add-certificates
+          xcode-project use-profiles --project "$XCODE_PROJECT"
+      - name: Increment build number
+        script: |
+          set -euo pipefail
+          if [ "$APP_STORE_APPLE_ID" = "REPLACE_WITH_NUMERIC_APPLE_ID" ]; then
+            echo "ERROR: Configura APP_STORE_APPLE_ID con el ID numerico real en App Store Connect." >&2
+            exit 1
+          fi
+          LATEST_BUILD="$(app-store-connect get-latest-testflight-build-number "$APP_STORE_APPLE_ID")"
+          agvtool new-version -all "$((LATEST_BUILD + 1))"
+      - name: Build signed IPA
+        script: |
+          set -euo pipefail
+          xcode-project build-ipa \
+            --project "$XCODE_PROJECT" \
+            --scheme "$XCODE_SCHEME"
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - $HOME/Library/Developer/Xcode/DerivedData/**/Build/**/*.dSYM
+    publishing:
+      app_store_connect:
+        auth: integration
+        submit_to_testflight: true

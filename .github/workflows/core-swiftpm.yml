@@ -1,0 +1,40 @@
+name: Core SwiftPM
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Packages/PesoFotosCore/**"
+      - ".github/workflows/core-swiftpm.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "Packages/PesoFotosCore/**"
+      - ".github/workflows/core-swiftpm.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-core:
+    name: PesoFotosCore (Ubuntu Swift 6.2)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Swift 6.2
+        uses: swift-actions/setup-swift@v3
+        with:
+          swift-version: "6.2"
+
+      - name: Swift version
+        run: swift --version
+
+      - name: Test PesoFotosCore
+        run: swift test --package-path Packages/PesoFotosCore

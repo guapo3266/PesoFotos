@@ -1,0 +1,25 @@
+# Default normalization for cross-platform Windows -> macOS/Linux CI
+* text=auto eol=lf
+
+# Swift, Apple project specs, plists, strings, configs, scripts
+*.swift      text eol=lf
+*.yml        text eol=lf
+*.yaml       text eol=lf
+*.plist      text eol=lf
+*.json       text eol=lf
+*.xcstrings  text eol=lf
+*.sh         text eol=lf
+*.md         text eol=lf
+*.txt        text eol=lf
+
+# PowerShell scripts (LF works cleanly in PS 5.1+ and pwsh)
+*.ps1        text eol=lf
+
+# Never let Git mutate Xcode project files if one is ever inspected locally
+*.pbxproj    binary
+
+# Binary assets
+*.png        binary
+*.jpg        binary
+*.jpeg       binary
+*.sqlite     binary
