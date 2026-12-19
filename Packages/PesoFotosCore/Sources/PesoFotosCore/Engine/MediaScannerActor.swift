@@ -93,7 +93,35 @@ public actor MediaScannerActor {
         let clock = ContinuousClock()
         let scanStart = clock.now
         var progress = ScanProgress(phase: .enumerating)
-        continuation.yield(ScanUpdate(progress: progress))
+
+        // Instant start: show the last session's results before PhotoKit enumeration even begins.
+        let cachedRecords = (try? await cache.loadAll()) ?? [:]
+
+        if Task.isCancelled {
+            progress.phase = .cancelled
+            progress.elapsedSeconds = Self.elapsedSeconds(since: scanStart, using: clock)
+            continuation.yield(ScanUpdate(progress: progress))
+            clearActiveTaskIfMatching(scanID: scanID)
+            continuation.finish()
+            return
+        }
+
+        var previewItems: [MediaAssetItem] = []
+        previewItems.reserveCapacity(cachedRecords.count)
+        for record in cachedRecords.values {
+            guard record.availability.isVisibleLocally,
+                  let item = record.item,
+                  item.availability.isVisibleLocally,
+                  scope == .allMedia || item.mediaKind == .video else {
+                continue
+            }
+            previewItems.append(item.withCacheFlag(true))
+        }
+        let previewedIDs = Set(previewItems.map(\.id))
+        if !previewItems.isEmpty {
+            progress.isUsingCachedEstimate = true
+        }
+        continuation.yield(ScanUpdate(progress: progress, addedOrUpdatedItems: previewItems))
 
         let allDescriptors: [RawAssetDescriptor]
         do {
@@ -123,17 +151,6 @@ public actor MediaScannerActor {
             return
         }
 
-        let cachedRecords = (try? await cache.loadAll()) ?? [:]
-
-        if Task.isCancelled {
-            progress.phase = .cancelled
-            progress.elapsedSeconds = Self.elapsedSeconds(since: scanStart, using: clock)
-            continuation.yield(ScanUpdate(progress: progress))
-            clearActiveTaskIfMatching(scanID: scanID)
-            continuation.finish()
-            return
-        }
-
         let liveIDs = Set(allDescriptors.map(\.id))
         let staleIDs = Set(cachedRecords.keys).subtracting(liveIDs)
         if !staleIDs.isEmpty {
@@ -145,22 +162,23 @@ public actor MediaScannerActor {
         let targetDescriptors = targetVideos + targetPhotos
         progress.totalCount = targetDescriptors.count
 
-        var warmStartItems: [MediaAssetItem] = []
         var remainingCachedPreviewIDs: Set<String> = []
+        // Shown from cache at launch but no longer matching the library: re-measured, and hidden
+        // if the new measurement says they are not on the device anymore.
+        var stalePreviewIDs: Set<String> = []
         var videosToMeasure: [RawAssetDescriptor] = []
         var photosToMeasure: [RawAssetDescriptor] = []
+        var hasMatchedCachedItems = false
 
         for descriptor in targetDescriptors {
             if let record = cachedRecords[descriptor.id],
-               record.modificationDate == descriptor.modificationDate,
-               record.resourceSignature == descriptor.resourceSignature,
-               record.availability != .unverifiable {
+               Self.cacheRecordMatches(record, descriptor: descriptor) {
                 if record.availability.isVisibleLocally,
                    let cachedItem = record.item,
                    cachedItem.availability.isVisibleLocally {
                     let flaggedItem = cachedItem.withCacheFlag(true)
-                    warmStartItems.append(flaggedItem)
                     progress.isUsingCachedEstimate = true
+                    hasMatchedCachedItems = true
 
                     if forceRescan {
                         remainingCachedPreviewIDs.insert(descriptor.id)
@@ -196,6 +214,9 @@ public actor MediaScannerActor {
                 }
             }
 
+            if previewedIDs.contains(descriptor.id) {
+                stalePreviewIDs.insert(descriptor.id)
+            }
             if descriptor.mediaKind == .video {
                 videosToMeasure.append(descriptor)
             } else {
@@ -206,13 +227,7 @@ public actor MediaScannerActor {
         if videosToMeasure.isEmpty && photosToMeasure.isEmpty {
             progress.phase = .completed
             progress.elapsedSeconds = Self.elapsedSeconds(since: scanStart, using: clock)
-            continuation.yield(
-                ScanUpdate(
-                    progress: progress,
-                    addedOrUpdatedItems: warmStartItems,
-                    removedIDs: staleIDs
-                )
-            )
+            continuation.yield(ScanUpdate(progress: progress, removedIDs: staleIDs))
             clearActiveTaskIfMatching(scanID: scanID)
             continuation.finish()
             return
@@ -220,13 +235,7 @@ public actor MediaScannerActor {
 
         progress.phase = videosToMeasure.isEmpty ? .scanningPhotos : .scanningVideos
         progress.elapsedSeconds = Self.elapsedSeconds(since: scanStart, using: clock)
-        continuation.yield(
-            ScanUpdate(
-                progress: progress,
-                addedOrUpdatedItems: warmStartItems,
-                removedIDs: staleIDs
-            )
-        )
+        continuation.yield(ScanUpdate(progress: progress, removedIDs: staleIDs))
 
         var emittedCancelled = false
 
@@ -243,12 +252,14 @@ public actor MediaScannerActor {
                     phase: .scanningVideos,
                     progress: progress,
                     remainingCachedPreviewIDs: remainingCachedPreviewIDs,
+                    stalePreviewIDs: stalePreviewIDs,
                     scanStart: scanStart,
                     clock: clock,
                     continuation: continuation
                 )
                 progress = outcome.progress
                 remainingCachedPreviewIDs = outcome.remainingCachedPreviewIDs
+                stalePreviewIDs = outcome.stalePreviewIDs
                 emittedCancelled = outcome.cancelled
             }
         }
@@ -271,12 +282,14 @@ public actor MediaScannerActor {
                     phase: .scanningPhotos,
                     progress: progress,
                     remainingCachedPreviewIDs: remainingCachedPreviewIDs,
+                    stalePreviewIDs: stalePreviewIDs,
                     scanStart: scanStart,
                     clock: clock,
                     continuation: continuation
                 )
                 progress = outcome.progress
                 remainingCachedPreviewIDs = outcome.remainingCachedPreviewIDs
+                stalePreviewIDs = outcome.stalePreviewIDs
                 emittedCancelled = outcome.cancelled
             }
         }
@@ -287,6 +300,8 @@ public actor MediaScannerActor {
             } else {
                 if forceRescan {
                     progress.isUsingCachedEstimate = !remainingCachedPreviewIDs.isEmpty
+                } else {
+                    progress.isUsingCachedEstimate = hasMatchedCachedItems || !stalePreviewIDs.isEmpty
                 }
                 progress.phase = .completed
             }
@@ -301,6 +316,7 @@ public actor MediaScannerActor {
     private struct PhaseOutcome {
         var progress: ScanProgress
         var remainingCachedPreviewIDs: Set<String>
+        var stalePreviewIDs: Set<String>
         var cancelled: Bool
     }
 
@@ -310,12 +326,14 @@ public actor MediaScannerActor {
         phase: ScanPhase,
         progress initialProgress: ScanProgress,
         remainingCachedPreviewIDs initialCachedPreviewIDs: Set<String>,
+        stalePreviewIDs initialStalePreviewIDs: Set<String>,
         scanStart: ContinuousClock.Instant,
         clock: ContinuousClock,
         continuation: AsyncStream<ScanUpdate>.Continuation
     ) async -> PhaseOutcome {
         var progress = initialProgress
         var remainingCachedPreviewIDs = initialCachedPreviewIDs
+        var stalePreviewIDs = initialStalePreviewIDs
         var iterator = descriptors.makeIterator()
         var pendingItems: [MediaAssetItem] = []
         var pendingRemovedIDs: Set<String> = []
@@ -357,6 +375,7 @@ public actor MediaScannerActor {
                     measurement: measurement,
                     progress: &progress,
                     remainingCachedPreviewIDs: &remainingCachedPreviewIDs,
+                    stalePreviewIDs: &stalePreviewIDs,
                     pendingItems: &pendingItems,
                     pendingRemovedIDs: &pendingRemovedIDs,
                     pendingCacheRecords: &pendingCacheRecords
@@ -424,6 +443,7 @@ public actor MediaScannerActor {
         return PhaseOutcome(
             progress: progress,
             remainingCachedPreviewIDs: remainingCachedPreviewIDs,
+            stalePreviewIDs: stalePreviewIDs,
             cancelled: wasCancelled
         )
     }
@@ -433,6 +453,7 @@ public actor MediaScannerActor {
         measurement: AssetMeasurementResult,
         progress: inout ScanProgress,
         remainingCachedPreviewIDs: inout Set<String>,
+        stalePreviewIDs: inout Set<String>,
         pendingItems: inout [MediaAssetItem],
         pendingRemovedIDs: inout Set<String>,
         pendingCacheRecords: inout [CachedAssetRecord]
@@ -452,6 +473,7 @@ public actor MediaScannerActor {
             if remainingCachedPreviewIDs.remove(descriptor.id) != nil {
                 progress.isUsingCachedEstimate = !remainingCachedPreviewIDs.isEmpty
             }
+            stalePreviewIDs.remove(descriptor.id)
             pendingItems.append(item)
             pendingCacheRecords.append(
                 CachedAssetRecord(
@@ -469,6 +491,8 @@ public actor MediaScannerActor {
             if remainingCachedPreviewIDs.remove(descriptor.id) != nil {
                 progress.isUsingCachedEstimate = !remainingCachedPreviewIDs.isEmpty
                 pendingRemovedIDs.insert(descriptor.id)
+            } else if stalePreviewIDs.remove(descriptor.id) != nil {
+                pendingRemovedIDs.insert(descriptor.id)
             }
             pendingCacheRecords.append(
                 CachedAssetRecord(
@@ -485,6 +509,8 @@ public actor MediaScannerActor {
             progress.errorCount += 1
             if remainingCachedPreviewIDs.remove(descriptor.id) != nil {
                 progress.isUsingCachedEstimate = !remainingCachedPreviewIDs.isEmpty
+                pendingRemovedIDs.insert(descriptor.id)
+            } else if stalePreviewIDs.remove(descriptor.id) != nil {
                 pendingRemovedIDs.insert(descriptor.id)
             }
             // Do not cache `.unverifiable` so future scans retry transient failures.
@@ -553,6 +579,24 @@ public actor MediaScannerActor {
             }
         }
         return resources.first(where: { !($0.filename ?? "").isEmpty })?.filename
+    }
+
+    /// Cache hit test. Modification dates are compared with a 1 ms tolerance because the SQLite cache
+    /// stores them as `timeIntervalSince1970`, and that round trip changes the last bit of ~40% of
+    /// PhotoKit's sub-second dates: exact equality made those assets be re-measured on every launch.
+    static func cacheRecordMatches(_ record: CachedAssetRecord, descriptor: RawAssetDescriptor) -> Bool {
+        guard record.availability != .unverifiable,
+              record.resourceSignature == descriptor.resourceSignature else {
+            return false
+        }
+        switch (record.modificationDate, descriptor.modificationDate) {
+        case (nil, nil):
+            return true
+        case let (cached?, live?):
+            return abs(cached.timeIntervalSince(live)) < 0.001
+        default:
+            return false
+        }
     }
 
     private static func elapsedSeconds(

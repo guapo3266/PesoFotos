@@ -182,6 +182,50 @@ struct SQLiteScanCacheTests {
         #expect(try await cache.loadAll()["keep-after-reinsert"] == record)
     }
 
+    @Test("Loads every record when decoding spans several parallel chunks")
+    func loadsAllRecordsAcrossParallelChunks() async throws {
+        let (directory, databaseURL) = makeTempDatabaseURL()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let measuredAt = Date(timeIntervalSince1970: 1_760_000_000)
+        let totalRecords = 1_337
+        let records: [CachedAssetRecord] = (0..<totalRecords).map { index in
+            let id = "asset-\(index)"
+            if index.isMultiple(of: 5) {
+                return CachedAssetRecord(
+                    id: id,
+                    modificationDate: nil,
+                    resourceSignature: "v1|photo",
+                    measuredAt: measuredAt,
+                    item: nil,
+                    availability: .cloudOnly
+                )
+            }
+            return CachedAssetRecord(
+                id: id,
+                modificationDate: measuredAt,
+                resourceSignature: "v1|video",
+                measuredAt: measuredAt,
+                item: makeVideoItem(
+                    id: id,
+                    localBytes: Int64(index + 1) * 1_000,
+                    measuredAt: measuredAt,
+                    modificationDate: measuredAt
+                ),
+                availability: .local
+            )
+        }
+
+        let cache = try SQLiteScanCacheActor(databaseURL: databaseURL)
+        try await cache.upsert(records)
+
+        let loaded = try await cache.loadAll()
+        #expect(loaded.count == totalRecords)
+        for record in records {
+            #expect(loaded[record.id] == record)
+        }
+    }
+
     @Test("Default database URL targets scan_cache.sqlite")
     func defaultDatabaseURLShape() {
         let url = SQLiteScanCacheActor.defaultDatabaseURL()

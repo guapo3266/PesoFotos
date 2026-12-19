@@ -9,12 +9,14 @@ struct MediaGridView<Header: View, EmptyState: View>: View {
     let onTapItem: (MediaAssetItem) -> Void
     let onToggleQueue: (MediaAssetItem) -> Void
     let onEnterSelectionAndSelect: (MediaAssetItem) -> Void
+    let onSelectionChange: (Set<String>) -> Void
     @ViewBuilder let header: () -> Header
     @ViewBuilder let emptyState: () -> EmptyState
 
     @Environment(\.thumbnailProvider) private var thumbnailProvider
     @Environment(\.displayScale) private var displayScale
     @State private var cachedIDs: Set<String> = []
+    @State private var dragSession = DragSelectionSession()
 
     private let columns = [
         GridItem(.adaptive(minimum: 108, maximum: 160), spacing: 3)
@@ -78,8 +80,16 @@ struct MediaGridView<Header: View, EmptyState: View>: View {
                         .onAppear {
                             updatePrefetchWindow(around: index)
                         }
+                        .dragSelectionFrame(id: item.id, in: dragSession)
                     }
                 }
+                .dragToSelect(
+                    isActive: isSelecting,
+                    session: dragSession,
+                    items: items,
+                    selectedIDs: selectedIDs,
+                    onSelectionChange: onSelectionChange
+                )
                 .padding(.horizontal, 3)
             }
             .padding(.top, 4)

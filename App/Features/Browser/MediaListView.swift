@@ -9,12 +9,14 @@ struct MediaListView<Header: View, EmptyState: View>: View {
     let queuedIDs: Set<String>
     let onTapItem: (MediaAssetItem) -> Void
     let onToggleQueue: (MediaAssetItem) -> Void
+    let onSelectionChange: (Set<String>) -> Void
     @ViewBuilder let header: () -> Header
     @ViewBuilder let emptyState: () -> EmptyState
 
     @Environment(\.thumbnailProvider) private var thumbnailProvider
     @Environment(\.displayScale) private var displayScale
     @State private var cachedIDs: Set<String> = []
+    @State private var dragSession = DragSelectionSession()
 
     private let thumbnailPointSize = CGSize(width: 60, height: 60)
 
@@ -28,7 +30,7 @@ struct MediaListView<Header: View, EmptyState: View>: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(spacing: 8) {
+            VStack(spacing: 8) {
                 header()
                     .padding(.horizontal, 16)
                     .padding(.bottom, 6)
@@ -36,52 +38,65 @@ struct MediaListView<Header: View, EmptyState: View>: View {
                 emptyState()
                     .padding(.horizontal, 16)
 
-                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                    let isSelected = selectedIDs.contains(item.id)
-                    let isQueued = queuedIDs.contains(item.id)
+                LazyVStack(spacing: 8) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                        let isSelected = selectedIDs.contains(item.id)
+                        let isQueued = queuedIDs.contains(item.id)
 
-                    MediaListRow(
-                        item: item,
-                        maxBytes: maxBytes,
-                        thumbnailPointSize: thumbnailPointSize,
-                        isSelecting: isSelecting,
-                        isSelected: isSelected,
-                        isQueued: isQueued
-                    )
-                    .contentShape(.rect(cornerRadius: 14))
-                    .onTapGesture {
-                        onTapItem(item)
-                    }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button(role: isQueued ? .cancel : .destructive) {
-                            onToggleQueue(item)
-                        } label: {
-                            Label(
-                                isQueued ? String(localized: "queue.action.remove") : String(localized: "queue.action.add"),
-                                systemImage: isQueued ? "arrow.uturn.backward" : "trash"
-                            )
-                        }
-                    }
-                    .contextMenu {
-                        Button {
-                            onToggleQueue(item)
-                        } label: {
-                            Label(
-                                isQueued ? String(localized: "queue.action.remove") : String(localized: "queue.action.add"),
-                                systemImage: isQueued ? "arrow.uturn.backward" : "trash"
-                            )
-                        }
-                        Button {
+                        MediaListRow(
+                            item: item,
+                            maxBytes: maxBytes,
+                            thumbnailPointSize: thumbnailPointSize,
+                            isSelecting: isSelecting,
+                            isSelected: isSelected,
+                            isQueued: isQueued
+                        )
+                        .contentShape(.rect(cornerRadius: 14))
+                        .onTapGesture {
                             onTapItem(item)
-                        } label: {
-                            Label("Ver detalles", systemImage: "info.circle")
                         }
-                    }
-                    .padding(.horizontal, 16)
-                    .onAppear {
-                        updatePrefetchWindow(around: index)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            // Horizontal drags select while in selection mode.
+                            if !isSelecting {
+                                Button(role: isQueued ? .cancel : .destructive) {
+                                    onToggleQueue(item)
+                                } label: {
+                                    Label(
+                                        isQueued ? String(localized: "queue.action.remove") : String(localized: "queue.action.add"),
+                                        systemImage: isQueued ? "arrow.uturn.backward" : "trash"
+                                    )
+                                }
+                            }
+                        }
+                        .contextMenu {
+                            Button {
+                                onToggleQueue(item)
+                            } label: {
+                                Label(
+                                    isQueued ? String(localized: "queue.action.remove") : String(localized: "queue.action.add"),
+                                    systemImage: isQueued ? "arrow.uturn.backward" : "trash"
+                                )
+                            }
+                            Button {
+                                onTapItem(item)
+                            } label: {
+                                Label("Ver detalles", systemImage: "info.circle")
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .onAppear {
+                            updatePrefetchWindow(around: index)
+                        }
+                        .dragSelectionFrame(id: item.id, in: dragSession)
                     }
                 }
+                .dragToSelect(
+                    isActive: isSelecting,
+                    session: dragSession,
+                    items: items,
+                    selectedIDs: selectedIDs,
+                    onSelectionChange: onSelectionChange
+                )
             }
             .padding(.top, 4)
             .padding(.bottom, 20)

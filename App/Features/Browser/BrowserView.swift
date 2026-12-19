@@ -7,6 +7,9 @@ struct BrowserView: View {
     @Environment(DeleteQueueStore.self) private var deleteQueueStore
     @Environment(PreviewStore.self) private var previewStore
 
+    @State private var isPresentingSizeSheet = false
+    @State private var openQueueAfterSizeSheet = false
+
     var body: some View {
         @Bindable var deleteQueueStore = deleteQueueStore
         @Bindable var previewStore = previewStore
@@ -26,6 +29,9 @@ struct BrowserView: View {
                         onTapItem: handleItemTap,
                         onToggleQueue: { item in
                             deleteQueueStore.toggle(item.id)
+                        },
+                        onSelectionChange: { ids in
+                            browserStore.setSelection(ids)
                         },
                         header: {
                             browserHeader(queueSummary: queueSummary)
@@ -47,6 +53,9 @@ struct BrowserView: View {
                         onEnterSelectionAndSelect: { item in
                             browserStore.setSelecting(true)
                             browserStore.toggleSelection(for: item.id)
+                        },
+                        onSelectionChange: { ids in
+                            browserStore.setSelection(ids)
                         },
                         header: {
                             browserHeader(queueSummary: queueSummary)
@@ -72,6 +81,16 @@ struct BrowserView: View {
                             ? String(localized: "browser.view.grid")
                             : String(localized: "browser.view.list")
                     )
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        isPresentingSizeSheet = true
+                    } label: {
+                        Image(systemName: "scalemass")
+                    }
+                    .disabled(browserStore.displayedItems.isEmpty)
+                    .accessibilityLabel("Borrar los que pesan más de…")
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
@@ -102,6 +121,27 @@ struct BrowserView: View {
                         Text(browserStore.isSelecting ? String(localized: "browser.done") : String(localized: "browser.select"))
                     }
                 }
+            }
+            .sheet(isPresented: $isPresentingSizeSheet, onDismiss: {
+                // Open the review only once the size sheet is gone: two sheets can't overlap.
+                if openQueueAfterSizeSheet {
+                    openQueueAfterSizeSheet = false
+                    deleteQueueStore.isPresentingSheet = true
+                }
+            }) {
+                SizeThresholdSheet(
+                    items: browserStore.displayedItems,
+                    filterTitle: MediaFormatting.filterTitle(browserStore.selectedFilter),
+                    onQueue: { ids in
+                        deleteQueueStore.enqueue(contentsOf: ids)
+                        openQueueAfterSizeSheet = true
+                    },
+                    onSelect: { ids in
+                        browserStore.setSelecting(true)
+                        browserStore.setSelection(ids)
+                    }
+                )
+                .presentationDetents([.medium, .large])
             }
             .safeAreaBar(edge: .bottom) {
                 FloatingQueueBar(

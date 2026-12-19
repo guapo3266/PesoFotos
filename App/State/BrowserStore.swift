@@ -23,8 +23,16 @@ final class BrowserStore {
 
     private let scanner: MediaScannerActor
     private let library: any PhotoLibraryProviding
+    private let preferences: UserDefaults?
     private var scanTask: Task<Void, Never>?
     private var changeObserverTask: Task<Void, Never>?
+    private var shouldResumeScanOnForeground = false
+
+    private enum PreferenceKey {
+        static let scanScope = "browser.scanScope"
+        static let sortOption = "browser.sortOption"
+        static let viewMode = "browser.viewMode"
+    }
 
     var totalLocalBytes: Int64 {
         filterStats[.all]?.totalLocalBytes ?? 0
@@ -38,18 +46,35 @@ final class BrowserStore {
         progress.phase.isRunning
     }
 
+    /// - Parameter preferences: where scope, sort and view mode survive relaunches; `nil` keeps them in memory only.
     init(
         scanner: MediaScannerActor,
-        library: any PhotoLibraryProviding
+        library: any PhotoLibraryProviding,
+        preferences: UserDefaults? = nil
     ) {
         self.scanner = scanner
         self.library = library
+        self.preferences = preferences
+
+        if let preferences {
+            if let raw = preferences.string(forKey: PreferenceKey.scanScope), let scope = ScanScope(rawValue: raw) {
+                scanScope = scope
+            }
+            if let raw = preferences.string(forKey: PreferenceKey.sortOption), let sort = SortOption(rawValue: raw) {
+                sortOption = sort
+            }
+            if let raw = preferences.string(forKey: PreferenceKey.viewMode), let mode = ViewMode(rawValue: raw) {
+                viewMode = mode
+            }
+        }
     }
 
     func startScan(scope: ScanScope? = nil, forceRescan: Bool = false) {
         let resolvedScope = scope ?? scanScope
         scanScope = resolvedScope
+        persistPreferences()
         needsRefreshNotice = false
+        shouldResumeScanOnForeground = false
 
         scanTask?.cancel()
         let scanner = self.scanner
@@ -63,13 +88,26 @@ final class BrowserStore {
         scanTask = task
     }
 
+    /// iOS suspends PhotoKit work in the background: stop now and pick up where we left off on return.
+    func suspendScanForBackground() {
+        guard isScanning else { return }
+        cancelScan()
+        shouldResumeScanOnForeground = true
+    }
+
+    /// Resumes an interrupted scan. Already-measured assets come straight from the cache.
+    func resumeScanIfSuspended() {
+        guard shouldResumeScanOnForeground else { return }
+        shouldResumeScanOnForeground = false
+        startScan(forceRescan: false)
+    }
+
     func cancelScan() {
+        // Cancelling the consumer terminates the AsyncStream, whose onTermination cancels the scan.
+        // (A detached `scanner.cancel()` here could land after a scan started right away by
+        // `resumeScanIfSuspended()` and kill it.)
         scanTask?.cancel()
         scanTask = nil
-        let scanner = self.scanner
-        Task {
-            await scanner.cancel()
-        }
         if progress.phase.isRunning {
             progress.phase = .cancelled
         }
@@ -114,16 +152,19 @@ final class BrowserStore {
     func setSort(_ sort: SortOption) {
         guard sortOption != sort else { return }
         sortOption = sort
+        persistPreferences()
         recomputeDisplayedItems()
     }
 
     func setViewMode(_ mode: ViewMode) {
         viewMode = mode
+        persistPreferences()
     }
 
     func setScanScope(_ scope: ScanScope, restartScan: Bool = true) {
         guard scanScope != scope else { return }
         scanScope = scope
+        persistPreferences()
         if scope == .videosOnly {
             let photoIDs = Set(catalogByID.values.compactMap { $0.mediaKind == .photo ? $0.id : nil })
             if !photoIDs.isEmpty {
@@ -156,6 +197,18 @@ final class BrowserStore {
 
     func selectAllDisplayed() {
         selectedIDs.formUnion(displayedItems.map(\.id))
+    }
+
+    /// Replaces the whole selection (drag-to-select, size threshold). Unknown IDs are dropped.
+    func setSelection(_ ids: Set<String>) {
+        let valid = ids.filter { catalogByID[$0] != nil }
+        guard valid != selectedIDs else { return }
+        selectedIDs = valid
+    }
+
+    /// Displayed items (current filter) strictly heavier than `minimumBytes`.
+    func displayedItemsHeavier(than minimumBytes: Int64) -> [MediaAssetItem] {
+        MediaQueryEngine.items(displayedItems, heavierThan: minimumBytes)
     }
 
     func clearSelection() {
@@ -209,6 +262,13 @@ final class BrowserStore {
         needsRefreshNotice = false
     }
 
+    private func persistPreferences() {
+        guard let preferences else { return }
+        preferences.set(scanScope.rawValue, forKey: PreferenceKey.scanScope)
+        preferences.set(sortOption.rawValue, forKey: PreferenceKey.sortOption)
+        preferences.set(viewMode.rawValue, forKey: PreferenceKey.viewMode)
+    }
+
     private func recomputeDerivedState() {
         let allItems = Array(catalogByID.values)
         filterStats = MediaQueryEngine.computeFilterStats(for: allItems)
@@ -228,12 +288,12 @@ final class BrowserStore {
         hasCachedItems = anyCached
         oldestCachedMeasurementDate = oldestCached
 
-        recomputeDisplayedItems()
+        recomputeDisplayedItems(from: allItems)
     }
 
-    private func recomputeDisplayedItems() {
+    private func recomputeDisplayedItems(from allItems: [MediaAssetItem]? = nil) {
         let filtered = MediaQueryEngine.filterAndSort(
-            items: Array(catalogByID.values),
+            items: allItems ?? Array(catalogByID.values),
             filter: selectedFilter,
             sort: sortOption
         )

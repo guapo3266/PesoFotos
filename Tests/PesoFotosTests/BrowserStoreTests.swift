@@ -148,6 +148,140 @@ struct BrowserStoreTests {
         #expect(store.displayedItems.map(\.id) == ["vid-1"])
     }
 
+    @Test("setSelection drops IDs that are not in the catalog")
+    @MainActor
+    func setSelectionFiltersUnknownIDs() {
+        let library = StubPhotoLibrary()
+        let store = BrowserStore(scanner: makeScanner(library: library), library: library)
+        store.applyScanUpdate(
+            ScanUpdate(
+                progress: ScanProgress(phase: .completed),
+                addedOrUpdatedItems: [makeLocalItem(id: "a", bytes: 10), makeLocalItem(id: "b", bytes: 20)]
+            )
+        )
+
+        store.setSelection(["a", "b", "ghost"])
+
+        #expect(store.selectedIDs == ["a", "b"])
+    }
+
+    @Test("Heavier-than query follows the current filter and is strict")
+    @MainActor
+    func heavierThanUsesDisplayedItems() {
+        let library = StubPhotoLibrary()
+        let store = BrowserStore(scanner: makeScanner(library: library), library: library)
+        let photo = MediaAssetItem(
+            id: "photo-big",
+            mediaKind: .photo,
+            categories: [.all, .photos],
+            localBytes: 900,
+            availability: .local,
+            sizeMethod: .resourceMetadataFileSize,
+            measuredAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        store.applyScanUpdate(
+            ScanUpdate(
+                progress: ScanProgress(phase: .completed),
+                addedOrUpdatedItems: [
+                    makeLocalItem(id: "v-500", bytes: 500),
+                    makeLocalItem(id: "v-100", bytes: 100),
+                    photo,
+                ]
+            )
+        )
+
+        #expect(Set(store.displayedItemsHeavier(than: 100).map(\.id)) == ["v-500", "photo-big"])
+
+        store.setFilter(.videos)
+        #expect(store.displayedItemsHeavier(than: 100).map(\.id) == ["v-500"])
+    }
+
+    @Test("Scope, sort and view mode survive a relaunch")
+    @MainActor
+    func preferencesPersistAcrossInstances() throws {
+        let suiteName = "pesofotos.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let library = StubPhotoLibrary()
+        let first = BrowserStore(scanner: makeScanner(library: library), library: library, preferences: defaults)
+        first.setSort(.newestFirst)
+        first.setViewMode(.grid)
+        first.setScanScope(.videosOnly, restartScan: false)
+
+        let relaunched = BrowserStore(scanner: makeScanner(library: library), library: library, preferences: defaults)
+        #expect(relaunched.sortOption == .newestFirst)
+        #expect(relaunched.viewMode == .grid)
+        #expect(relaunched.scanScope == .videosOnly)
+    }
+
+    @Test("A scan interrupted by going to the background resumes on return")
+    @MainActor
+    func resumesScanAfterBackground() async throws {
+        let library = StubPhotoLibrary(descriptors: [RawAssetDescriptor(id: "v1", mediaKind: .video)])
+        let scanner = MediaScannerActor(
+            library: library,
+            measurer: StubMeasurer(bytesByID: ["v1": 1_000]),
+            cache: InMemoryScanCacheActor(),
+            batchItemThreshold: 1,
+            batchInterval: .milliseconds(10)
+        )
+        let store = BrowserStore(scanner: scanner, library: library)
+
+        store.applyScanUpdate(ScanUpdate(progress: ScanProgress(phase: .scanningVideos)))
+        store.suspendScanForBackground()
+        #expect(store.progress.phase == .cancelled)
+
+        store.resumeScanIfSuspended()
+        try await waitUntil { store.progress.phase == .completed }
+        #expect(store.catalogByID["v1"]?.localBytes == 1_000)
+
+        // Nothing pending: a second foreground does not start another scan.
+        store.resumeScanIfSuspended()
+        #expect(store.progress.phase == .completed)
+    }
+
+    @Test("Drag selection selects the index range and deselects when starting on a selected item")
+    @MainActor
+    func dragSelectionSessionRanges() throws {
+        let items = (0..<6).map { makeLocalItem(id: "i\($0)", bytes: Int64(100 - $0)) }
+        let session = DragSelectionSession()
+        for (index, item) in items.enumerated() {
+            // Two columns of 100×100 cells.
+            let frame = CGRect(x: CGFloat(index % 2) * 100, y: CGFloat(index / 2) * 100, width: 100, height: 100)
+            session.frames.set(frame, for: item.id)
+        }
+
+        let began = try #require(session.begin(at: CGPoint(x: 50, y: 50), items: items, currentSelection: []))
+        #expect(began == ["i0"])
+        let extended = try #require(session.move(to: CGPoint(x: 150, y: 150)))
+        #expect(extended == ["i0", "i1", "i2", "i3"])
+        #expect(session.move(to: CGPoint(x: 160, y: 160)) == nil) // same cell: no update
+        let shrunk = try #require(session.move(to: CGPoint(x: 150, y: 50)))
+        #expect(shrunk == ["i0", "i1"])
+        session.end()
+
+        let deselected = try #require(
+            session.begin(at: CGPoint(x: 150, y: 50), items: items, currentSelection: ["i0", "i1", "i5"])
+        )
+        #expect(deselected == ["i0", "i5"])
+        let deselectedRange = try #require(session.move(to: CGPoint(x: 50, y: 150)))
+        #expect(deselectedRange == ["i0", "i5"])
+    }
+
+    @Test("Drag selection prefers the newest frame when stale ones overlap")
+    @MainActor
+    func dragSelectionPrefersFreshFrames() throws {
+        let items = [makeLocalItem(id: "old", bytes: 1), makeLocalItem(id: "new", bytes: 2)]
+        let session = DragSelectionSession()
+        let sameSpot = CGRect(x: 0, y: 0, width: 100, height: 100)
+        session.frames.set(sameSpot, for: "old")
+        session.frames.set(sameSpot, for: "new")
+
+        let selection = try #require(session.begin(at: CGPoint(x: 10, y: 10), items: items, currentSelection: []))
+        #expect(selection == ["new"])
+    }
+
     @Test("External PhotoLibraryChangeEvent purges removed IDs and flags refresh on insert/change")
     @MainActor
     func externalChangeReconciliation() {

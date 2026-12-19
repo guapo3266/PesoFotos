@@ -49,6 +49,13 @@ public enum MediaQueryEngine {
         return self.sort(filtered, by: sort)
     }
 
+    /// Locally visible items strictly heavier than `minimumBytes`, in their original order.
+    public static func items(_ items: [MediaAssetItem], heavierThan minimumBytes: Int64) -> [MediaAssetItem] {
+        items.filter { item in
+            item.availability.isVisibleLocally && item.localBytes > minimumBytes
+        }
+    }
+
     public static func sort(_ items: [MediaAssetItem], by option: SortOption) -> [MediaAssetItem] {
         items.sorted { lhs, rhs in
             compare(lhs, rhs, by: option)

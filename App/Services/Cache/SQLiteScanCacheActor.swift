@@ -22,22 +22,91 @@ nonisolated private final class SQLiteHandle: @unchecked Sendable {
     }
 }
 
+/// One `asset_cache` row before its JSON payload is decoded.
+nonisolated private struct RawCacheRow: Sendable {
+    let id: String
+    let modificationDate: Date?
+    let resourceSignature: String
+    let measuredAt: Date
+    let availability: LocalAvailability
+    let itemPayload: Data?
+}
+
+/// Gathers records decoded concurrently by `DispatchQueue.concurrentPerform`.
+nonisolated private final class DecodedRecordCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var records: [String: CachedAssetRecord]
+
+    init(capacity: Int) {
+        var initial: [String: CachedAssetRecord] = [:]
+        initial.reserveCapacity(capacity)
+        records = initial
+    }
+
+    func merge(_ chunk: [CachedAssetRecord]) {
+        lock.withLock {
+            for record in chunk {
+                records[record.id] = record
+            }
+        }
+    }
+
+    func snapshot() -> [String: CachedAssetRecord] {
+        lock.withLock { records }
+    }
+}
+
 actor SQLiteScanCacheActor: AssetScanCaching {
     private let handle: SQLiteHandle
     private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
 
+    /// Lives in Application Support: iOS purges `Caches/` precisely when storage runs low, which is
+    /// when people open this app, so the previous results were lost and everything was re-measured.
     static func defaultDatabaseURL() -> URL {
-        let baseDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        let baseDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return baseDirectory
             .appendingPathComponent("PesoFotos", isDirectory: true)
             .appendingPathComponent("scan_cache.sqlite", isDirectory: false)
     }
 
+    /// Location used by earlier builds.
+    nonisolated static func legacyDatabaseURL() -> URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("PesoFotos", isDirectory: true)
+            .appendingPathComponent("scan_cache.sqlite", isDirectory: false)
+    }
+
+    /// Moves an existing cache (database plus its WAL/SHM side files) from `Caches/` so the first
+    /// launch after updating keeps the previous results. Call before opening the database.
+    nonisolated static func migrateLegacyDatabaseIfNeeded(to destination: URL) {
+        let fileManager = FileManager.default
+        guard let legacy = legacyDatabaseURL(),
+              legacy.standardizedFileURL != destination.standardizedFileURL,
+              fileManager.fileExists(atPath: legacy.path),
+              !fileManager.fileExists(atPath: destination.path) else {
+            return
+        }
+        try? fileManager.createDirectory(
+            at: destination.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        for suffix in ["", "-wal", "-shm"] {
+            let source = URL(fileURLWithPath: legacy.path + suffix)
+            let target = URL(fileURLWithPath: destination.path + suffix)
+            if fileManager.fileExists(atPath: source.path) {
+                try? fileManager.moveItem(at: source, to: target)
+            }
+        }
+    }
+
     init(databaseURL: URL) throws {
-        let parentDirectory = databaseURL.deletingLastPathComponent()
+        var parentDirectory = databaseURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
+        // Rebuildable data: keep it out of iCloud/iTunes backups.
+        var backupExclusion = URLResourceValues()
+        backupExclusion.isExcludedFromBackup = true
+        try? parentDirectory.setResourceValues(backupExclusion)
 
         var rawDB: OpaquePointer?
         let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
@@ -67,7 +136,9 @@ actor SQLiteScanCacheActor: AssetScanCaching {
         }
         defer { sqlite3_finalize(statement) }
 
-        var records: [String: CachedAssetRecord] = [:]
+        // Read raw rows sequentially (cheap), then decode the JSON payloads on every core:
+        // decoding is the dominant cost of a warm start with tens of thousands of cached items.
+        var rows: [RawCacheRow] = []
         while true {
             let stepResult = sqlite3_step(statement)
             if stepResult == SQLITE_DONE {
@@ -97,30 +168,71 @@ actor SQLiteScanCacheActor: AssetScanCaching {
                 continue
             }
 
-            let item: MediaAssetItem?
+            let itemPayload: Data?
             if sqlite3_column_type(statement, 5) == SQLITE_NULL {
-                item = nil
+                itemPayload = nil
             } else if let blobPointer = sqlite3_column_blob(statement, 5) {
                 let blobLength = Int(sqlite3_column_bytes(statement, 5))
-                let data = Data(bytes: blobPointer, count: blobLength)
-                guard let decodedItem = try? decoder.decode(MediaAssetItem.self, from: data) else {
-                    continue
-                }
-                item = decodedItem
+                itemPayload = Data(bytes: blobPointer, count: blobLength)
             } else {
-                item = nil
+                itemPayload = nil
             }
 
-            records[id] = CachedAssetRecord(
-                id: id,
-                modificationDate: modificationDate,
-                resourceSignature: resourceSignature,
-                measuredAt: measuredAt,
-                item: item,
-                availability: availability
+            rows.append(
+                RawCacheRow(
+                    id: id,
+                    modificationDate: modificationDate,
+                    resourceSignature: resourceSignature,
+                    measuredAt: measuredAt,
+                    availability: availability,
+                    itemPayload: itemPayload
+                )
             )
         }
-        return records
+        return Self.decodeRecords(rows)
+    }
+
+    /// Decodes cached rows in parallel chunks. Rows whose payload fails to decode are skipped,
+    /// matching the previous sequential behaviour so they get re-measured.
+    nonisolated private static func decodeRecords(_ rows: [RawCacheRow]) -> [String: CachedAssetRecord] {
+        guard !rows.isEmpty else { return [:] }
+
+        let chunkSize = 512
+        let chunkCount = (rows.count + chunkSize - 1) / chunkSize
+        let collector = DecodedRecordCollector(capacity: rows.count)
+
+        DispatchQueue.concurrentPerform(iterations: chunkCount) { chunkIndex in
+            let decoder = JSONDecoder()
+            let lower = chunkIndex * chunkSize
+            let upper = min(lower + chunkSize, rows.count)
+            var decoded: [CachedAssetRecord] = []
+            decoded.reserveCapacity(upper - lower)
+
+            for row in rows[lower..<upper] {
+                let item: MediaAssetItem?
+                if let payload = row.itemPayload {
+                    guard let decodedItem = try? decoder.decode(MediaAssetItem.self, from: payload) else {
+                        continue
+                    }
+                    item = decodedItem
+                } else {
+                    item = nil
+                }
+                decoded.append(
+                    CachedAssetRecord(
+                        id: row.id,
+                        modificationDate: row.modificationDate,
+                        resourceSignature: row.resourceSignature,
+                        measuredAt: row.measuredAt,
+                        item: item,
+                        availability: row.availability
+                    )
+                )
+            }
+            collector.merge(decoded)
+        }
+
+        return collector.snapshot()
     }
 
     func upsert(_ records: [CachedAssetRecord]) async throws {

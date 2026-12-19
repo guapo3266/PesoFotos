@@ -135,6 +135,8 @@ struct MediaInspectorSheet: View {
             return "Tamaño lógico de archivo"
         case .resourceStreamByteCount:
             return "Conteo real de bytes locales"
+        case .resourceMetadataFileSize:
+            return "Tamaño de archivo (metadatos de Fotos)"
         }
     }
 

@@ -19,7 +19,8 @@ final class AppRootContainer {
         )
         self.browserStore = BrowserStore(
             scanner: dependencies.scanner,
-            library: dependencies.library
+            library: dependencies.library,
+            preferences: .standard
         )
         self.deleteQueueStore = DeleteQueueStore(library: dependencies.library)
         self.previewStore = PreviewStore(previewMedia: dependencies.previewMedia)
@@ -49,11 +50,14 @@ struct PesoFotosApp: App {
     private func handleScenePhaseChange(_ phase: ScenePhase) {
         switch phase {
         case .background:
-            root.browserStore.cancelScan()
+            root.browserStore.suspendScanForBackground()
             root.dependencies.thumbnails.stopCachingAll()
             root.previewStore.pauseVideo()
         case .active:
             root.appStore.refreshAuthorization()
+            if root.appStore.hasLibraryAccess {
+                root.browserStore.resumeScanIfSuspended()
+            }
         case .inactive:
             break
         @unknown default:

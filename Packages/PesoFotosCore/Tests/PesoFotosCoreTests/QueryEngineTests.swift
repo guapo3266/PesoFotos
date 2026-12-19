@@ -26,6 +26,21 @@ struct QueryEngineTests {
         )
     }
 
+    @Test func heavierThanKeepsOnlyLocalItemsStrictlyAboveThreshold() {
+        let items: [MediaAssetItem] = [
+            makeItem(id: "big", categories: [.all, .photos], bytes: 300),
+            makeItem(id: "exact", categories: [.all, .photos], bytes: 200),
+            makeItem(id: "small", categories: [.all, .photos], bytes: 50),
+            makeItem(id: "partial", categories: [.all, .photos], bytes: 900, availability: .partialLocal),
+            makeItem(id: "cloud", categories: [.all, .photos], bytes: 9_999, availability: .cloudOnly),
+        ]
+
+        let heavy = MediaQueryEngine.items(items, heavierThan: 200)
+
+        #expect(heavy.map(\.id) == ["big", "partial"])
+        #expect(MediaQueryEngine.items(items, heavierThan: 10_000).isEmpty)
+    }
+
     @Test func computesExactStatsWithoutDoubleCountingOverlappingChips() {
         let items: [MediaAssetItem] = [
             makeItem(id: "v-prores", kind: .video, categories: [.all, .videos, .rawOrProRes], bytes: 500),

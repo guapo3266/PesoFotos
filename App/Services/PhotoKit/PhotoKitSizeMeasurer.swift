@@ -13,6 +13,12 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
         self.libraryAdapter = libraryAdapter
     }
 
+    /// `true` when this iOS build exposes per-resource size and local-availability metadata,
+    /// letting the scan read sizes straight from the Photos database instead of streaming every byte.
+    nonisolated static var usesMetadataFastPath: Bool {
+        supportsMetadataFastPath
+    }
+
     nonisolated func measure(descriptor: RawAssetDescriptor) async -> AssetMeasurementResult {
         guard !Task.isCancelled else {
             return Self.unverifiableResult(method: descriptor.mediaKind == .video ? .avURLAssetTotalAllocated : .resourceStreamByteCount)
@@ -25,18 +31,34 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
         case .video:
             return await measureVideo(asset: asset, descriptor: descriptor)
         case .photo:
-            return await measureResources(asset: asset)
+            return await measureResources(Self.fetchResources(for: asset))
         }
     }
 
     private func measureVideo(asset: PHAsset, descriptor: RawAssetDescriptor) async -> AssetMeasurementResult {
+        let snapshotResources = Self.fetchResources(for: asset)
+
+        // Metadata already says the original lives only in iCloud: skip the AVAsset XPC round trip.
+        if let primary = snapshotResources.first(where: { $0.value.type == .video }),
+           let primaryMetadata = Self.metadataBreakdown(for: primary.value),
+           primaryMetadata.availability == .cloudOnly {
+            if descriptor.hasAdjustments {
+                return await measureResources(snapshotResources)
+            }
+            return AssetMeasurementResult(
+                availability: .cloudOnly,
+                totalLocalBytes: 0,
+                primaryMethod: .resourceMetadataFileSize
+            )
+        }
+
         let avResult = await requestOriginalAVURLAsset(for: asset)
 
         switch avResult {
         case .cloudOnly:
             // Confirm secondary edited resources aren't unexpectedly stored locally.
             if descriptor.hasAdjustments {
-                return await measureResources(asset: asset)
+                return await measureResources(snapshotResources)
             }
             return AssetMeasurementResult(
                 availability: .cloudOnly,
@@ -45,15 +67,14 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
             )
 
         case .unavailable:
-            // Fallback for AVComposition or non-URL video assets: stream each PHAssetResource safely.
-            return await measureResources(asset: asset)
+            // Fallback for AVComposition or non-URL video assets: measure each PHAssetResource.
+            return await measureResources(snapshotResources)
 
         case .urlAsset(let boxedAsset):
             let urlAsset = boxedAsset.value
             let (primaryBytes, primaryMethod) = Self.allocatedFileSize(at: urlAsset.url)
             let codecInfo = await Self.inspectVideoCodec(in: urlAsset)
 
-            let snapshotResources = Self.fetchResources(for: asset)
             let resourceDescriptors = Self.makeResourceDescriptors(from: snapshotResources)
             let isRAW = resourceDescriptors.contains(where: \.conformsToRAW)
             let primaryResource = snapshotResources.first { $0.value.type == .video }?.value
@@ -70,12 +91,14 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
             var totalBytes = primaryBytes
             var hasNonLocalSecondary = false
 
+            // Secondary resources (edited render, adjustment data) can weigh gigabytes: read their size
+            // from metadata when possible instead of streaming the whole render through XPC.
             let secondaryResources = snapshotResources.filter { $0.value.type != .video }
             for boxedResource in secondaryResources {
                 if Task.isCancelled {
                     return Self.unverifiableResult(method: primaryMethod)
                 }
-                let entry = await measureResourceStreamBytes(boxedResource)
+                let entry = await measureResourceBytes(boxedResource)
                 breakdowns.append(entry)
                 switch entry.availability {
                 case .local, .partialLocal:
@@ -100,8 +123,7 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
         }
     }
 
-    private func measureResources(asset: PHAsset) async -> AssetMeasurementResult {
-        let resources = Self.fetchResources(for: asset)
+    private func measureResources(_ resources: [SendableBox<PHAssetResource>]) async -> AssetMeasurementResult {
         guard !resources.isEmpty else {
             return Self.unverifiableResult(method: .resourceStreamByteCount)
         }
@@ -115,12 +137,16 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
         var localCount = 0
         var cloudCount = 0
         var errorCount = 0
+        var usedByteStreaming = false
 
         for boxedResource in resources {
             if Task.isCancelled {
                 return Self.unverifiableResult(method: .resourceStreamByteCount)
             }
-            let entry = await measureResourceStreamBytes(boxedResource)
+            let entry = await measureResourceBytes(boxedResource)
+            if entry.method == .resourceStreamByteCount {
+                usedByteStreaming = true
+            }
             breakdowns.append(entry)
             switch entry.availability {
             case .local, .partialLocal:
@@ -149,10 +175,68 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
         return AssetMeasurementResult(
             availability: availability,
             totalLocalBytes: max(0, totalLocalBytes),
-            primaryMethod: .resourceStreamByteCount,
+            primaryMethod: usedByteStreaming ? .resourceStreamByteCount : .resourceMetadataFileSize,
             breakdown: breakdowns,
             resources: resourceDescriptors,
             isRAW: isRAW
+        )
+    }
+
+    /// Metadata first (no bytes moved); falls back to streaming the resource when metadata is missing.
+    private func measureResourceBytes(_ boxedResource: SendableBox<PHAssetResource>) async -> ResourceSizeBreakdown {
+        if let metadata = Self.metadataBreakdown(for: boxedResource.value) {
+            return metadata
+        }
+        return await measureResourceStreamBytes(boxedResource)
+    }
+
+    // MARK: - Metadata fast path
+
+    private static let fileSizeKey = "fileSize"
+    private static let locallyAvailableKey = "locallyAvailable"
+
+    /// Checked once per process. When Apple removes either accessor, every resource transparently
+    /// falls back to `measureResourceStreamBytes`, so the scan stays correct (just slower).
+    private static let supportsMetadataFastPath: Bool = {
+        let hasFileSize = PHAssetResource.instancesRespond(to: NSSelectorFromString("fileSize"))
+        let hasAvailability = PHAssetResource.instancesRespond(to: NSSelectorFromString("isLocallyAvailable"))
+            || PHAssetResource.instancesRespond(to: NSSelectorFromString("locallyAvailable"))
+        return hasFileSize && hasAvailability
+    }()
+
+    /// Reads size + local availability from the Photos database record of the resource.
+    /// Returns `nil` when the metadata is unavailable or implausible so the caller streams bytes instead.
+    private static func metadataBreakdown(for resource: PHAssetResource) -> ResourceSizeBreakdown? {
+        guard supportsMetadataFastPath else { return nil }
+        guard let isLocal = (resource.value(forKey: locallyAvailableKey) as? NSNumber)?.boolValue else {
+            return nil
+        }
+
+        let typeLabel = PhotoKitErrorMapper.resourceTypeLabel(for: resource.type)
+        let filename = resource.filename
+        let utIdentifier = resource.contentType.identifier
+
+        guard isLocal else {
+            return ResourceSizeBreakdown(
+                typeLabel: typeLabel,
+                filename: filename,
+                utIdentifier: utIdentifier,
+                localBytes: 0,
+                availability: .cloudOnly,
+                method: .resourceMetadataFileSize
+            )
+        }
+
+        guard let fileSize = (resource.value(forKey: fileSizeKey) as? NSNumber)?.int64Value, fileSize > 0 else {
+            return nil
+        }
+        return ResourceSizeBreakdown(
+            typeLabel: typeLabel,
+            filename: filename,
+            utIdentifier: utIdentifier,
+            localBytes: fileSize,
+            availability: .local,
+            method: .resourceMetadataFileSize
         )
     }
 

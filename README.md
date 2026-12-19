@@ -11,6 +11,12 @@ App nativa SwiftUI (Liquid Glass, Swift 6) pensada para editarse desde Windows y
 
 El nombre de la app es `PesoFotos` y el Bundle ID por defecto es `com.ejemplo.pesofotos` (puedes sobrescribirlo desde `workflow_dispatch` en GitHub Actions o en `codemagic.yaml`).
 
+## Uso
+
+- **Lista instantánea al abrir:** los resultados del último escaneo se guardan en SQLite (`Application Support/PesoFotos/scan_cache.sqlite`, fuera de la copia de iCloud) y se muestran antes de enumerar la fototeca; luego solo se mide lo nuevo o modificado. El modo (todo/solo videos), el orden y la vista también se recuerdan. Si sales de la app a mitad de escaneo, continúa al volver.
+- **Seleccionar deslizando el dedo:** en modo **Seleccionar**, arrastra en horizontal sobre un elemento y luego hacia arriba o abajo para marcar todo el rango (si empiezas sobre uno ya marcado, desmarca). Cerca del borde de la pantalla la lista se desplaza sola. En vertical se sigue desplazando con normalidad.
+- **Borrar los que pesan más de X:** el botón de la báscula abre un selector de umbral (atajos de 10 MB a 2 GB o deslizador); respeta el filtro actual, muestra cuántos elementos y cuánto espacio son, y los manda a la cola de borrado para confirmarlos (o solo los selecciona).
+
 ## Validación local en Windows (antes de subir)
 
 ```powershell
@@ -46,8 +52,8 @@ El plan gratuito personal ofrece **250 min/mes** en `mac_mini_m2`.
 
 ## Limitaciones reales de iOS e iCloud
 
-- **Sin KVC privado:** no se usan `value(forKey: "fileSize")` ni `"locallyAvailable"`. El escaneo de videos es rápido (`AVURLAsset` + `totalFileAllocatedSizeKey`); el primer escaneo completo de fotos locales lee bytes por XPC (`PHAssetResourceManager.requestData`) sin cargar archivos en RAM, así que con miles de fotos locales tarda minutos y consume batería. Usa el modo **Solo videos (rápido)** cuando quieras resultados inmediatos.
+- **Tamaños por metadatos (ruta rápida):** fotos y recursos secundarios de video (render editado, datos de ajuste) se miden leyendo `fileSize` y `locallyAvailable` de cada `PHAssetResource` (claves KVC no documentadas, comprobadas con `instancesRespond(to:)` antes de usarlas para no lanzar `NSUnknownKeyException`). Esto evita transferir bytes por XPC y deja el escaneo de una biblioteca grande en segundos en lugar de minutos. Si una versión de iOS retira esas claves, o un recurso no reporta tamaño, la app vuelve automáticamente al conteo real de bytes (`PHAssetResourceManager.requestData`), que es correcto pero lento. El video principal sigue midiéndose por bloques APFS (`AVURLAsset` + `totalFileAllocatedSizeKey`) para detectar el códec ProRes. Al ser API no documentada, Apple podría objetarla en una revisión de App Store/TestFlight; con Sideloadly no aplica.
 - **Eliminados hace poco:** borrar desde PhotoKit mueve los archivos a **Eliminados hace poco** durante 30 días. No libera espacio real al instante; vacíalo manualmente en la app Fotos.
 - **Caché vs iCloud:** "Optimizar almacenamiento" puede evictar archivos a iCloud sin cambiar `modificationDate`. PesoFotos marca datos cacheados, permite reescanear y vuelve a exigir `isNetworkAccessAllowed = false` en vista previa.
-- **Discrepancias con Ajustes:** videos miden bloques APFS asignados y fotos miden bytes lógicos; clones APFS y espacio purgable impiden coincidir byte a byte con Ajustes > Almacenamiento.
+- **Discrepancias con Ajustes:** videos miden bloques APFS asignados y fotos miden el tamaño lógico del archivo; clones APFS y espacio purgable impiden coincidir byte a byte con Ajustes > Almacenamiento.
 - **Pruebas finales en hardware real:** el simulador no reproduce evicción de iCloud, tamaños APFS reales ni el comportamiento térmico de un iPhone con miles de elementos.

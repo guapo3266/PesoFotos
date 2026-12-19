@@ -17,17 +17,24 @@ struct AppDependencies {
         let libraryAdapter = PhotoKitLibraryAdapter()
         let measurer = PhotoKitSizeMeasurer(libraryAdapter: libraryAdapter)
         let cache: any AssetScanCaching
-        if let sqliteCache = try? SQLiteScanCacheActor(
-            databaseURL: SQLiteScanCacheActor.defaultDatabaseURL()
-        ) {
+        let databaseURL = SQLiteScanCacheActor.defaultDatabaseURL()
+        SQLiteScanCacheActor.migrateLegacyDatabaseIfNeeded(to: databaseURL)
+        if let sqliteCache = try? SQLiteScanCacheActor(databaseURL: databaseURL) {
             cache = sqliteCache
         } else {
             cache = InMemoryScanCacheActor()
         }
+        // Metadata measurement takes ~1 ms per photo, so the UI batch must be time-driven:
+        // emitting every 25 items would re-sort the whole catalog on the main thread dozens of times per second.
+        let fastPath = PhotoKitSizeMeasurer.usesMetadataFastPath
         let scanner = MediaScannerActor(
             library: libraryAdapter,
             measurer: measurer,
-            cache: cache
+            cache: cache,
+            videoConcurrency: 4,
+            photoConcurrency: fastPath ? 6 : 3,
+            batchItemThreshold: fastPath ? 500 : 25,
+            batchInterval: .milliseconds(fastPath ? 300 : 200)
         )
         let thumbnails = ThumbnailService(libraryAdapter: libraryAdapter)
         let previewMedia = PreviewMediaService(libraryAdapter: libraryAdapter)

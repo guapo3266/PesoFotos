@@ -348,7 +348,10 @@ struct ScannerActorTests {
         let emittedCached = try #require(emittedItems.first(where: { $0.id == cachedVideo.id }))
         #expect(emittedCached.isFromCache)
 
-        let emittedChanged = try #require(emittedItems.first(where: { $0.id == changedPhoto.id }))
+        // The stale cached preview is emitted first (instant start); the re-measured value replaces it.
+        let previewChanged = try #require(emittedItems.first(where: { $0.id == changedPhoto.id }))
+        #expect(previewChanged.isFromCache)
+        let emittedChanged = try #require(emittedItems.last(where: { $0.id == changedPhoto.id }))
         #expect(!emittedChanged.isFromCache)
         #expect(emittedChanged.localBytes == 450)
 
@@ -363,6 +366,111 @@ struct ScannerActorTests {
         let updatedCache = try await cache.loadAll()
         #expect(updatedCache[stalePhotoID] == nil)
         #expect(updatedCache[changedPhoto.id]?.item?.localBytes == 450)
+    }
+
+    @Test func emitsCachedListBeforeEnumerationAndToleratesDateRoundTripDrift() async throws {
+        // Sub-second PhotoKit date whose last bit changes when stored as timeIntervalSince1970 in SQLite.
+        let liveDate = Date(timeIntervalSinceReferenceDate: 781_692_800.123_456_8)
+        let storedDate = Date(timeIntervalSince1970: liveDate.timeIntervalSince1970)
+        #expect(storedDate != liveDate)
+        let video = RawAssetDescriptor(id: "v-drift", mediaKind: .video, modificationDate: liveDate)
+        let cachedItem = MediaAssetItem(
+            id: video.id,
+            mediaKind: .video,
+            categories: [.all, .videos],
+            localBytes: 9_000,
+            availability: .local,
+            sizeMethod: .avURLAssetTotalAllocated,
+            measuredAt: fixedDate
+        )
+        let cache = InMemoryScanCacheActor(initialRecords: [
+            video.id: CachedAssetRecord(
+                id: video.id,
+                modificationDate: storedDate,
+                resourceSignature: video.resourceSignature,
+                measuredAt: fixedDate,
+                item: cachedItem,
+                availability: .local
+            ),
+        ])
+        let measurer = MockSizeMeasurer(resultsByID: [:])
+        let scanner = MediaScannerActor(
+            library: MockPhotoLibrary(descriptors: [video]),
+            measurer: measurer,
+            cache: cache,
+            batchItemThreshold: 1,
+            now: { fixedDate }
+        )
+
+        var updates: [ScanUpdate] = []
+        let stream = await scanner.scan(scope: .allMedia)
+        for await update in stream {
+            updates.append(update)
+        }
+
+        let first = try #require(updates.first)
+        #expect(first.progress.phase == .enumerating)
+        #expect(first.addedOrUpdatedItems.map(\.id) == [video.id])
+        #expect(first.addedOrUpdatedItems.first?.isFromCache == true)
+
+        let measured = await measurer.snapshotMeasuredIDs()
+        #expect(measured.isEmpty)
+
+        let finalProgress = try #require(updates.last?.progress)
+        #expect(finalProgress.phase == .completed)
+        #expect(finalProgress.accumulatedLocalBytes == 9_000)
+        #expect(finalProgress.isUsingCachedEstimate)
+    }
+
+    @Test func hidesCachedPreviewWhenChangedAssetIsNowCloudOnly() async throws {
+        let photo = makeDescriptor(id: "p-offloaded", kind: .photo, modOffset: 120)
+        let cachedItem = MediaAssetItem(
+            id: photo.id,
+            mediaKind: .photo,
+            categories: [.all, .photos],
+            localBytes: 4_000,
+            availability: .local,
+            sizeMethod: .resourceStreamByteCount,
+            measuredAt: fixedDate
+        )
+        let cache = InMemoryScanCacheActor(initialRecords: [
+            photo.id: CachedAssetRecord(
+                id: photo.id,
+                modificationDate: fixedDate,
+                resourceSignature: photo.resourceSignature,
+                measuredAt: fixedDate,
+                item: cachedItem,
+                availability: .local
+            ),
+        ])
+        let measurer = MockSizeMeasurer(resultsByID: [
+            photo.id: AssetMeasurementResult(
+                availability: .cloudOnly,
+                totalLocalBytes: 0,
+                primaryMethod: .resourceMetadataFileSize
+            ),
+        ])
+        let scanner = MediaScannerActor(
+            library: MockPhotoLibrary(descriptors: [photo]),
+            measurer: measurer,
+            cache: cache,
+            batchItemThreshold: 1,
+            now: { fixedDate }
+        )
+
+        var updates: [ScanUpdate] = []
+        let stream = await scanner.scan(scope: .allMedia)
+        for await update in stream {
+            updates.append(update)
+        }
+
+        #expect(updates.first?.addedOrUpdatedItems.map(\.id) == [photo.id])
+        let removedIDs = updates.reduce(into: Set<String>()) { $0.formUnion($1.removedIDs) }
+        #expect(removedIDs.contains(photo.id))
+
+        let finalProgress = try #require(updates.last?.progress)
+        #expect(finalProgress.skippedCloudCount == 1)
+        #expect(!finalProgress.isUsingCachedEstimate)
     }
 
     @Test func forceRescanReverifiesCachedItemsAndRemovesEvicted() async throws {
