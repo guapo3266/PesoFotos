@@ -75,7 +75,7 @@ final class PreviewStore {
         let previewMedia = self.previewMedia
 
         loadTask = Task { [weak self] in
-            do {
+            do throws(PreviewLoadError) {
                 switch mediaKind {
                 case .photo:
                     let image = try await previewMedia.loadLocalImage(

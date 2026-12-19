@@ -24,7 +24,6 @@ final class ThumbnailService: ThumbnailProviding {
 
     init(libraryAdapter: PhotoKitLibraryAdapter) {
         self.libraryAdapter = libraryAdapter
-        imageManager.allowsCachingHighQualityImages = false
 
         let boxedManager = SendableBox(value: imageManager)
         let token = NotificationCenter.default.addObserver(

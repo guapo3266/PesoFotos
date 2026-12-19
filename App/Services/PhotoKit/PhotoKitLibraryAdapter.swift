@@ -16,12 +16,13 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
     }
 
     deinit {
-        stateLock.lock()
-        let shouldUnregister = isObserverRegistered
-        isObserverRegistered = false
-        let continuations = Array(changeContinuations.values)
-        changeContinuations.removeAll()
-        stateLock.unlock()
+        let (shouldUnregister, continuations) = stateLock.withLock { () -> (Bool, [AsyncStream<PhotoLibraryChangeEvent>.Continuation]) in
+            let unregister = isObserverRegistered
+            isObserverRegistered = false
+            let pending = Array(changeContinuations.values)
+            changeContinuations.removeAll()
+            return (unregister, pending)
+        }
 
         if shouldUnregister {
             PHPhotoLibrary.shared().unregisterChangeObserver(self)
@@ -71,10 +72,10 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
         }
 
         if !Task.isCancelled {
-            stateLock.lock()
-            lastFetchResult = fetchResult
-            assetsByID = snapshotMap
-            stateLock.unlock()
+            stateLock.withLock {
+                lastFetchResult = fetchResult
+                assetsByID = snapshotMap
+            }
         }
 
         return descriptors
@@ -146,9 +147,9 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
                 continuation.finish()
                 return
             }
-            self.stateLock.lock()
-            self.changeContinuations[token] = continuation
-            self.stateLock.unlock()
+            self.stateLock.withLock {
+                self.changeContinuations[token] = continuation
+            }
 
             continuation.onTermination = { [weak self] _ in
                 self?.removeContinuation(for: token)
@@ -157,9 +158,7 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
     }
 
     nonisolated func asset(for id: String) -> PHAsset? {
-        stateLock.lock()
-        let cached = assetsByID[id]
-        stateLock.unlock()
+        let cached = stateLock.withLock { assetsByID[id] }
 
         if let cached {
             return cached
@@ -167,9 +166,9 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
 
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
         if let fetched {
-            stateLock.lock()
-            assetsByID[id] = fetched
-            stateLock.unlock()
+            stateLock.withLock {
+                assetsByID[id] = fetched
+            }
         }
         return fetched
     }
@@ -181,15 +180,15 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
         var resultMap: [String: PHAsset] = [:]
         resultMap.reserveCapacity(ids.count)
 
-        stateLock.lock()
-        for id in ids {
-            if let cached = assetsByID[id] {
-                resultMap[id] = cached
-            } else {
-                missingIDs.append(id)
+        stateLock.withLock {
+            for id in ids {
+                if let cached = assetsByID[id] {
+                    resultMap[id] = cached
+                } else {
+                    missingIDs.append(id)
+                }
             }
         }
-        stateLock.unlock()
 
         if !missingIDs.isEmpty {
             let fetched = PHAsset.fetchAssets(withLocalIdentifiers: missingIDs, options: nil)
@@ -201,11 +200,11 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
                 newlyLoaded[asset.localIdentifier] = asset
             }
             if !newlyLoaded.isEmpty {
-                stateLock.lock()
-                for (id, asset) in newlyLoaded {
-                    assetsByID[id] = asset
+                stateLock.withLock {
+                    for (id, asset) in newlyLoaded {
+                        assetsByID[id] = asset
+                    }
                 }
-                stateLock.unlock()
             }
         }
 
@@ -218,12 +217,13 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
             return
         }
 
-        stateLock.lock()
-        let shouldRegister = !isObserverRegistered
-        if shouldRegister {
-            isObserverRegistered = true
+        let shouldRegister = stateLock.withLock { () -> Bool in
+            let register = !isObserverRegistered
+            if register {
+                isObserverRegistered = true
+            }
+            return register
         }
-        stateLock.unlock()
 
         if shouldRegister {
             PHPhotoLibrary.shared().register(self)
@@ -231,15 +231,13 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
     }
 
     private func removeContinuation(for token: UUID) {
-        stateLock.lock()
-        changeContinuations.removeValue(forKey: token)
-        stateLock.unlock()
+        stateLock.withLock {
+            changeContinuations.removeValue(forKey: token)
+        }
     }
 
     private func broadcast(_ event: PhotoLibraryChangeEvent) {
-        stateLock.lock()
-        let continuations = Array(changeContinuations.values)
-        stateLock.unlock()
+        let continuations = stateLock.withLock { Array(changeContinuations.values) }
 
         for continuation in continuations {
             continuation.yield(event)
@@ -308,9 +306,7 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
 
 nonisolated extension PhotoKitLibraryAdapter: PHPhotoLibraryChangeObserver {
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
-        stateLock.lock()
-        let currentFetch = lastFetchResult
-        stateLock.unlock()
+        let currentFetch = stateLock.withLock { lastFetchResult }
 
         guard let currentFetch else {
             broadcast(PhotoLibraryChangeEvent(requiresFullRescan: true))
@@ -325,18 +321,18 @@ nonisolated extension PhotoKitLibraryAdapter: PHPhotoLibraryChangeObserver {
         let insertedIDs = Set((details.insertedObjects).map(\.localIdentifier))
         let changedIDs = Set((details.changedObjects).map(\.localIdentifier))
 
-        stateLock.lock()
-        lastFetchResult = updatedFetch
-        for id in removedIDs {
-            assetsByID.removeValue(forKey: id)
+        stateLock.withLock {
+            lastFetchResult = updatedFetch
+            for id in removedIDs {
+                assetsByID.removeValue(forKey: id)
+            }
+            for asset in details.insertedObjects {
+                assetsByID[asset.localIdentifier] = asset
+            }
+            for asset in details.changedObjects {
+                assetsByID[asset.localIdentifier] = asset
+            }
         }
-        for asset in details.insertedObjects {
-            assetsByID[asset.localIdentifier] = asset
-        }
-        for asset in details.changedObjects {
-            assetsByID[asset.localIdentifier] = asset
-        }
-        stateLock.unlock()
 
         let requiresFullRescan = !details.hasIncrementalChanges
         if requiresFullRescan || !removedIDs.isEmpty || !insertedIDs.isEmpty || !changedIDs.isEmpty {
