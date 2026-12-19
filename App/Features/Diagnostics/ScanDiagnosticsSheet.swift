@@ -100,6 +100,30 @@ struct ScanDiagnosticsSheet: View {
                 .fontWeight(.semibold)
         }
 
+        if !report.propertyCosts.isEmpty {
+            Section("Recorrer la fototeca (ms por 1000 elementos)") {
+                LabeledContent("Base (crear elementos)", value: ScanDiagnosticsReport.decimal(report.baseMsPerThousand, 0))
+                    .monospacedDigit()
+                ForEach(report.propertyCosts) { cost in
+                    LabeledContent(cost.name, value: "+" + ScanDiagnosticsReport.decimal(cost.msPerThousand, 0))
+                        .monospacedDigit()
+                }
+            }
+        }
+
+        if let sequential = report.sequentialResourceMs, let random = report.randomResourceMs {
+            Section("Lista de archivos") {
+                row("En el orden de la fototeca", milliseconds: sequential)
+                row("Al azar", milliseconds: random)
+                if let local = report.localResourceMs {
+                    row("Elementos locales", milliseconds: local)
+                }
+                if let cloud = report.cloudResourceMs {
+                    row("Solo en iCloud (\(report.sampleCloudOnly) de \(report.sampleEntries))", milliseconds: cloud)
+                }
+            }
+        }
+
         Section("Fototeca y caché") {
             LabeledContent("Elementos", value: "\(report.libraryCount) (\(report.videoCount) videos)")
             LabeledContent("Recorrer fototeca", value: "\(ScanDiagnosticsReport.decimal(report.enumerationSeconds, 2)) s")
@@ -113,6 +137,10 @@ struct ScanDiagnosticsSheet: View {
             LabeledContent("Dispositivo", value: report.device)
             LabeledContent("Sistema", value: report.systemVersion)
             LabeledContent("Duración", value: "\(ScanDiagnosticsReport.decimal(report.totalSeconds, 1)) s")
+        } footer: {
+            if !report.keyProbes.isEmpty || !report.runtimeNotes.isEmpty {
+                Text("El informe copiado incluye además \(report.keyProbes.count) propiedades internas de Fotos probadas y sus API disponibles.")
+            }
         }
     }
 

@@ -33,7 +33,9 @@ struct AppDependencies {
             measurer: measurer,
             cache: cache,
             videoConcurrency: 4,
-            photoConcurrency: fastPath ? 6 : 3,
+            // Photos answers `assetResources(for:)` one request at a time (measured: 376/s with 1 in flight,
+            // 390/s with 16), so extra concurrency only parks cooperative threads in XPC waits.
+            photoConcurrency: fastPath ? 2 : 3,
             batchItemThreshold: fastPath ? 500 : 25,
             batchInterval: .milliseconds(fastPath ? 300 : 200)
         )

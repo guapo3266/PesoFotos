@@ -360,6 +360,11 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
     /// Fast metadata-only snapshot: intentionally avoids `PHAssetResource.assetResources(for:)`,
     /// which performs a synchronous XPC query to `photolibraryd` per asset and stalls enumeration
     /// on large libraries. Resources are inspected lazily per asset inside `PhotoKitSizeMeasurer`.
+    ///
+    /// `originalResourceChoice` is not read here either: a 33k-item library took 20.7 s to enumerate
+    /// on an iPhone 12, consistent with one property that is not batch-fetched costing a round trip
+    /// per asset (the diagnostics time each property). RAW is detected from the resources while
+    /// measuring, so the descriptor only loses a hint for the heaviest-first estimate.
     private static func makeFastDescriptor(from asset: PHAsset) -> RawAssetDescriptor {
         let subtypes = asset.mediaSubtypes
         return RawAssetDescriptor(
@@ -372,7 +377,7 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
             isCinematic: subtypes.contains(.videoCinematic),
             hasAdjustments: asset.hasAdjustments,
             isFavorite: asset.isFavorite,
-            originalChoiceIsRAW: asset.originalResourceChoice == .raw,
+            originalChoiceIsRAW: false,
             creationDate: asset.creationDate,
             modificationDate: asset.modificationDate,
             duration: asset.duration,
