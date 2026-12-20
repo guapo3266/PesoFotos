@@ -69,4 +69,7 @@ public enum LocalSizeMethod: String, Sendable, Codable, Hashable {
     case resourceStreamByteCount
     /// Size and local availability read from PhotoKit resource metadata, without streaming any bytes.
     case resourceMetadataFileSize
+    /// Original file size and local availability read from the asset record itself, without asking
+    /// Photos for the resource list (only for unedited, non-Live originals).
+    case assetOriginalMetadata
 }

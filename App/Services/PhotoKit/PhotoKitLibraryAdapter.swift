@@ -50,6 +50,16 @@ nonisolated final class PhotoKitLibraryAdapter: NSObject, PhotoLibraryProviding,
             let options = PHFetchOptions()
             options.includeHiddenAssets = false
             options.includeAllBurstAssets = false
+            // The measurer reads each original's size from the asset record: load it with the batches.
+            let prefetching = PhotoKitAssetHints.applyPrefetch(to: options)
+            if prefetching {
+                PhotoKitAssetHints.beginPrefetchedEnumeration()
+            }
+            defer {
+                if prefetching {
+                    PhotoKitAssetHints.endPrefetchedEnumeration()
+                }
+            }
 
             let fetchResult = PHAsset.fetchAssets(with: options)
             var descriptors: [RawAssetDescriptor] = []

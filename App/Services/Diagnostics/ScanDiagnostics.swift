@@ -22,6 +22,8 @@ nonisolated struct DiagnosticPropertyCost: Sendable, Identifiable, Equatable {
     let name: String
     /// Milliseconds per 1,000 assets on top of the base cost of creating them.
     let msPerThousand: Double
+    /// Whether the scan reads it (others are measured only for comparison).
+    var usedByScan = true
 
     var id: String { name }
 }
@@ -85,6 +87,26 @@ nonisolated struct ScanDiagnosticsReport: Sendable, Equatable {
     var sequentialResourceMs: Double?
     var randomResourceMs: Double?
 
+    /// Shortcut through the asset record (PhotoKitAssetHints), checked against the exact measurement.
+    var hintsAvailable = false
+    var prefetchActive = false
+    var hintValidated = 0
+    var hintUnverified = 0
+    var hintCloudSkips = 0
+    var hintCloudWrong = 0
+    var hintLocalShortcuts = 0
+    var hintLocalWrong = 0
+    var hintNeedsResources = 0
+    var hintMissedBytes: Int64 = 0
+    var hintOvercountBytes: Int64 = 0
+    var hintMsPerAsset: Double?
+
+    /// Experimental private batch query for resources.
+    var batchNotes: [String] = []
+    var batchMsPerAsset: Double?
+    var batchCompared = 0
+    var batchMatches = 0
+
     /// Resources without usable metadata, which fall back to streaming every byte.
     var slowResourceCount = 0
     var slowSampleCount = 0
@@ -122,6 +144,24 @@ nonisolated struct ScanDiagnosticsReport: Sendable, Equatable {
             lines.append("Este iOS no da el tamaño por metadatos: todo se mide leyendo bytes, que es lo más lento.")
         }
 
+        if hintValidated > 0 {
+            let skipped = hintCloudSkips + hintLocalShortcuts
+            let share = Double(skipped) / Double(hintValidated) * 100
+            let wrong = hintCloudWrong + hintLocalWrong
+            var line = "Ruta rápida: evita la consulta lenta en el \(Self.decimal(share, 0))% (\(hintCloudSkips) solo iCloud y \(hintLocalShortcuts) con el tamaño del original) y coincide con la medición exacta en \(hintValidated - wrong) de \(hintValidated)"
+            if let hintMsPerAsset {
+                line += ", a \(Self.decimal(hintMsPerAsset, 3)) ms por elemento"
+            }
+            lines.append(line + ".")
+            if wrong > 0 {
+                lines.append(
+                    "La ruta rápida falló en \(wrong): \(hintCloudWrong) locales tomados por iCloud (\(Self.megabytes(hintMissedBytes)) sin contar) y \(hintLocalWrong) con otro tamaño (\(Self.megabytes(hintOvercountBytes)) de más)."
+                )
+            }
+        } else if metadataFastPath, !hintsAvailable {
+            lines.append("Este iOS no tiene los atajos internos de Fotos: cada elemento usa la consulta normal.")
+        }
+
         let steps: [(name: String, ms: Double)] = [
             ("pedirle a iOS la lista de archivos de cada elemento", resourceListMs),
             ("leer tamaño y disponibilidad (metadatos)", metadataMs),
@@ -135,7 +175,7 @@ nonisolated struct ScanDiagnosticsReport: Sendable, Equatable {
             )
         }
 
-        if let worst = propertyCosts.max(by: { $0.msPerThousand < $1.msPerThousand }),
+        if let worst = propertyCosts.filter(\.usedByScan).max(by: { $0.msPerThousand < $1.msPerThousand }),
            worst.msPerThousand >= 100, libraryCount > 0 {
             let perAsset = worst.msPerThousand / 1_000
             let total = perAsset * Double(libraryCount) / 1_000
@@ -164,7 +204,11 @@ nonisolated struct ScanDiagnosticsReport: Sendable, Equatable {
         if let single = concurrency.first(where: { $0.level == 1 }), single.itemsPerSecond > 0,
            let best = bestConcurrency {
             let gain = best.itemsPerSecond / single.itemsPerSecond
-            if gain >= 2 {
+            if single.itemsPerSecond >= 1_500 {
+                lines.append(
+                    "El escaneo ya mide ~\(Self.decimal(best.itemsPerSecond, 0)) elementos por segundo (con \(best.level) a la vez)."
+                )
+            } else if gain >= 2 {
                 lines.append(
                     "iOS sí escala: con \(best.level) a la vez va \(Self.decimal(gain, 1))x más rápido que de uno en uno. Subir la concurrencia ayudaría."
                 )
@@ -191,6 +235,12 @@ nonisolated struct ScanDiagnosticsReport: Sendable, Equatable {
         if let sizeKey = keyProbes.first(where: { $0.sizeCompared >= 20 && Double($0.sizeMatches) >= 0.9 * Double($0.sizeCompared) }) {
             lines.append(
                 "«\(sizeKey.key)» da el tamaño del archivo original sin pedir la lista de archivos (coincide en \(sizeKey.sizeMatches) de \(sizeKey.sizeCompared))."
+            )
+        }
+
+        if let batchMsPerAsset, batchCompared > 0, resourceListMs > 0 {
+            lines.append(
+                "Consulta en lote (privada): \(Self.decimal(batchMsPerAsset, 3)) ms por elemento frente a \(Self.decimal(resourceListMs, 2)) ms una por una; coincide en \(batchMatches) de \(batchCompared)."
             )
         }
 
@@ -239,7 +289,8 @@ nonisolated struct ScanDiagnosticsReport: Sendable, Equatable {
             lines.append("Recorrer, por cada 1000 elementos (tramos de \(propertySliceSize), consulta inicial \(Self.decimal(fetchQuerySeconds, 2)) s):")
             lines.append("- base (crear elementos): \(Self.decimal(baseMsPerThousand, 0)) ms")
             for cost in propertyCosts {
-                lines.append("- \(cost.name): +\(Self.decimal(cost.msPerThousand, 0)) ms")
+                let note = cost.usedByScan ? "" : " (no se lee al escanear)"
+                lines.append("- \(cost.name): +\(Self.decimal(cost.msPerThousand, 0)) ms\(note)")
             }
         }
 
@@ -263,6 +314,24 @@ nonisolated struct ScanDiagnosticsReport: Sendable, Equatable {
         lines.append("Peticiones a la vez:")
         for sample in concurrency {
             lines.append("- \(sample.level): \(Self.decimal(sample.itemsPerSecond, 0)) por segundo (\(sample.itemCount) en \(Self.decimal(sample.seconds, 2)) s)")
+        }
+
+        lines.append("")
+        lines.append("Ruta rápida: atajos \(hintsAvailable ? "sí" : "no") · precarga \(prefetchActive ? "sí" : "no")")
+        if hintValidated > 0 || hintUnverified > 0 {
+            lines.append("- Validados contra la medición exacta: \(hintValidated) (sin verificar: \(hintUnverified))")
+            lines.append("- Solo iCloud sin consulta: \(hintCloudSkips) (fallos: \(hintCloudWrong), \(Self.megabytes(hintMissedBytes)) sin contar)")
+            lines.append("- Tamaño del original sin consulta: \(hintLocalShortcuts) (fallos: \(hintLocalWrong), \(Self.megabytes(hintOvercountBytes)) de más)")
+            lines.append("- Necesitan la consulta: \(hintNeedsResources)")
+            if let hintMsPerAsset {
+                lines.append("- Coste de la ruta rápida: \(Self.decimal(hintMsPerAsset, 3)) ms por elemento")
+            }
+        }
+
+        if !batchNotes.isEmpty {
+            lines.append("")
+            lines.append("Consulta en lote (privada):")
+            lines.append(contentsOf: batchNotes.map { "- \($0)" })
         }
 
         if !keyProbes.isEmpty {
@@ -299,6 +368,10 @@ nonisolated struct ScanDiagnosticsReport: Sendable, Equatable {
         guard value.isFinite else { return "–" }
         return String(format: "%.\(digits)f", value)
     }
+
+    static func megabytes(_ bytes: Int64) -> String {
+        decimal(Double(bytes) / 1_000_000, 1) + " MB"
+    }
 }
 
 nonisolated enum ScanDiagnosticsEvent: Sendable {
@@ -324,6 +397,12 @@ nonisolated final class ScanDiagnosticsRunner: Sendable {
     static let probeSliceSize = 250
     static let probeLevels = [1, 4, 8, 16]
     private static let orderSampleSize = 250
+    private static let hintValidationSize = 1_500
+    private static let batchProbeSize = 200
+    private static let batchSelectorName =
+        "assetResourcesForAssets:includeDerivatives:includeMetadata:includeAdjustmentOverflowDataBlob:"
+    private static let batchProbeInProgressKey = "diagnostics.batchProbe.inProgress"
+    private static let batchProbeCrashedKey = "diagnostics.batchProbe.crashed"
     private static let keyProbeSampleSize = 300
     private static let maxKeyProbes = 32
     private static let slowPathSampleLimit = 5
@@ -373,6 +452,8 @@ nonisolated final class ScanDiagnosticsRunner: Sendable {
         report.device = Self.deviceModel()
         report.systemVersion = ProcessInfo.processInfo.operatingSystemVersionString
         report.metadataFastPath = PhotoKitSizeMeasurer.usesMetadataFastPath
+        report.hintsAvailable = PhotoKitAssetHints.isAvailable
+        report.prefetchActive = PhotoKitAssetHints.canPrefetchOriginalMetadata
 
         step("Leyendo la caché…")
         var start = clock.now
@@ -431,6 +512,20 @@ nonisolated final class ScanDiagnosticsRunner: Sendable {
             )
         }
 
+        if !Task.isCancelled, report.hintsAvailable {
+            let validation = Array(remaining.prefix(Self.hintValidationSize))
+            remaining = remaining.dropFirst(validation.count)
+            step("Comparando la ruta rápida con la medición exacta (\(validation.count) elementos)…")
+            validateHints(on: validation, into: &report)
+        }
+
+        if !Task.isCancelled {
+            let batch = Array(remaining.prefix(Self.batchProbeSize))
+            remaining = remaining.dropFirst(batch.count)
+            step("Probando la consulta en lote…")
+            probeBatchResources(batch, into: &report)
+        }
+
         if !Task.isCancelled {
             step("Buscando atajos en las API internas de Fotos…")
             report.keyProbes = Self.probeKeys(on: entries)
@@ -461,43 +556,88 @@ nonisolated final class ScanDiagnosticsRunner: Sendable {
         let total = result.count
         report.fetchQuerySeconds = seconds(start.duration(to: clock.now))
 
-        let probes: [(name: String, read: (PHAsset) -> Void)] = [
-            ("base", { _ in }),
-            ("mediaSubtypes", { _ = $0.mediaSubtypes }),
-            ("creationDate", { _ = $0.creationDate }),
-            ("modificationDate", { _ = $0.modificationDate }),
-            ("duration", { _ = $0.duration }),
-            ("pixelWidth/Height", { _ = $0.pixelWidth; _ = $0.pixelHeight }),
-            ("isFavorite", { _ = $0.isFavorite }),
-            ("hasAdjustments", { _ = $0.hasAdjustments }),
-            ("originalResourceChoice", { _ = $0.originalResourceChoice }),
-            ("burstIdentifier", { _ = $0.burstIdentifier }),
-            ("playbackStyle", { _ = $0.playbackStyle }),
+        let prefetch = PhotoKitAssetHints.canPrefetchOriginalMetadata
+        var probes: [(name: String, usedByScan: Bool, read: (PHAsset) -> Void)] = [
+            ("base", true, { _ in }),
+            ("mediaSubtypes", true, { _ = $0.mediaSubtypes }),
+            ("creationDate", true, { _ = $0.creationDate }),
+            ("modificationDate", true, { _ = $0.modificationDate }),
+            ("duration", true, { _ = $0.duration }),
+            ("pixelWidth/Height", true, { _ = $0.pixelWidth; _ = $0.pixelHeight }),
+            ("isFavorite", true, { _ = $0.isFavorite }),
+            ("hasAdjustments", true, { _ = $0.hasAdjustments }),
+            ("originalResourceChoice", false, { _ = $0.originalResourceChoice }),
+            ("burstIdentifier", false, { _ = $0.burstIdentifier }),
+            ("playbackStyle", false, { _ = $0.playbackStyle }),
         ]
-        let sliceSize = min(1_000, total / probes.count)
+        if PhotoKitAssetHints.isAvailable {
+            probes.append((PhotoKitAssetHints.largerThanThumbKey, true, { _ = $0.value(forKey: PhotoKitAssetHints.largerThanThumbKey) }))
+            probes.append(("originalFilesize (sin precarga)", !prefetch, { readOriginalSize(of: $0) }))
+        }
+        // Two more slices from a fetch that preloads the original metadata.
+        let extraSlices = prefetch ? 2 : 0
+        let sliceSize = min(1_000, total / (probes.count + extraSlices))
         guard sliceSize >= 20 else { return }
         report.propertySliceSize = sliceSize
 
-        for (index, probe) in probes.enumerated() {
-            if Task.isCancelled { return }
-            start = clock.now
-            for position in (index * sliceSize)..<((index + 1) * sliceSize) {
+        func timeSlice(_ fetch: PHFetchResult<PHAsset>, slot: Int, read: (PHAsset) -> Void) -> Double {
+            let sliceStart = clock.now
+            for position in (slot * sliceSize)..<((slot + 1) * sliceSize) {
                 autoreleasepool {
-                    let asset = result.object(at: position)
+                    let asset = fetch.object(at: position)
                     _ = asset.localIdentifier
                     _ = asset.mediaType
-                    probe.read(asset)
+                    read(asset)
                 }
             }
-            let perThousand = milliseconds(start.duration(to: clock.now)) * 1_000 / Double(sliceSize)
+            return milliseconds(sliceStart.duration(to: clock.now)) * 1_000 / Double(sliceSize)
+        }
+
+        for (index, probe) in probes.enumerated() {
+            if Task.isCancelled { return }
+            let perThousand = timeSlice(result, slot: index, read: probe.read)
             if index == 0 {
                 report.baseMsPerThousand = perThousand
             } else {
                 report.propertyCosts.append(
-                    DiagnosticPropertyCost(name: probe.name, msPerThousand: max(0, perThousand - report.baseMsPerThousand))
+                    DiagnosticPropertyCost(
+                        name: probe.name,
+                        msPerThousand: max(0, perThousand - report.baseMsPerThousand),
+                        usedByScan: probe.usedByScan
+                    )
                 )
             }
         }
+
+        guard prefetch, !Task.isCancelled else { return }
+        let prefetchedOptions = PHFetchOptions()
+        prefetchedOptions.includeHiddenAssets = false
+        prefetchedOptions.includeAllBurstAssets = false
+        guard PhotoKitAssetHints.applyPrefetch(to: prefetchedOptions) else { return }
+        PhotoKitAssetHints.beginPrefetchedEnumeration()
+        defer { PhotoKitAssetHints.endPrefetchedEnumeration() }
+
+        let prefetched = PHAsset.fetchAssets(with: prefetchedOptions)
+        guard prefetched.count >= (probes.count + extraSlices) * sliceSize else { return }
+        let prefetchedBase = timeSlice(prefetched, slot: probes.count, read: { _ in })
+        let prefetchedRead = timeSlice(prefetched, slot: probes.count + 1, read: { readOriginalSize(of: $0) })
+        report.propertyCosts.append(
+            DiagnosticPropertyCost(
+                name: "precarga del original (al recorrer)",
+                msPerThousand: max(0, prefetchedBase - report.baseMsPerThousand)
+            )
+        )
+        report.propertyCosts.append(
+            DiagnosticPropertyCost(
+                name: "originalFilesize (con precarga)",
+                msPerThousand: max(0, prefetchedRead - prefetchedBase)
+            )
+        )
+    }
+
+    private static func readOriginalSize(of asset: PHAsset) {
+        guard let metadata = asset.value(forKey: PhotoKitAssetHints.originalMetadataKey) as? NSObject else { return }
+        _ = PhotoKitAssetHints.readNumber(PhotoKitAssetHints.originalFilesizeKey, on: metadata)
     }
 
     private static func contiguousWindow(
@@ -693,6 +833,197 @@ nonisolated final class ScanDiagnosticsRunner: Sendable {
                 }
             }
         }
+    }
+
+    // MARK: - Shortcut validation
+
+    /// Runs the scan's shortcut on untouched assets (timed), then the exact resource measurement on the
+    /// same assets, and counts every disagreement.
+    private func validateHints(on sample: [RawAssetDescriptor], into report: inout ScanDiagnosticsReport) {
+        let clock = ContinuousClock()
+        var hintMs = 0.0
+        var timed = 0
+
+        for descriptor in sample {
+            if Task.isCancelled { break }
+            guard let asset = adapter.asset(for: descriptor.id) else { continue }
+
+            let start = clock.now
+            let decision = PhotoKitAssetHints.decide(for: asset, descriptor: descriptor)
+            hintMs += Self.milliseconds(start.duration(to: clock.now))
+            timed += 1
+
+            let resources = PhotoKitSizeMeasurer.fetchResources(for: asset)
+            var totalLocal: Int64 = 0
+            var anyLocal = false
+            var primaryLocal = false
+            var complete = !resources.isEmpty
+            for boxedResource in resources {
+                guard let breakdown = PhotoKitSizeMeasurer.metadataBreakdown(for: boxedResource.value) else {
+                    complete = false
+                    break
+                }
+                if breakdown.availability == .local {
+                    anyLocal = true
+                    totalLocal += breakdown.localBytes
+                    if boxedResource.value.type == .photo || boxedResource.value.type == .video {
+                        primaryLocal = true
+                    }
+                }
+            }
+            guard complete else {
+                report.hintUnverified += 1
+                continue
+            }
+
+            report.hintValidated += 1
+            switch decision {
+            case .cloudOnly:
+                report.hintCloudSkips += 1
+                if anyLocal {
+                    report.hintCloudWrong += 1
+                    report.hintMissedBytes += totalLocal
+                }
+            case .localOriginal(let bytes, _, _):
+                report.hintLocalShortcuts += 1
+                let tolerance = max(Int64(1_024), totalLocal / 50)
+                if !primaryLocal || abs(bytes - totalLocal) > tolerance {
+                    report.hintLocalWrong += 1
+                    report.hintOvercountBytes += max(0, bytes - totalLocal)
+                    report.hintMissedBytes += max(0, totalLocal - bytes)
+                }
+            case .needsResources:
+                report.hintNeedsResources += 1
+            }
+        }
+
+        report.hintMsPerAsset = timed > 0 ? hintMs / Double(timed) : nil
+    }
+
+    // MARK: - Private batch query
+
+    /// Tries Photos' internal batch variant of `assetResources(for:)` on untouched assets and compares
+    /// it with the public call. A flag in UserDefaults skips it for good if it ever ends the process.
+    private func probeBatchResources(_ descriptors: [RawAssetDescriptor], into report: inout ScanDiagnosticsReport) {
+        let defaults = UserDefaults.standard
+        if defaults.bool(forKey: Self.batchProbeInProgressKey) {
+            defaults.set(true, forKey: Self.batchProbeCrashedKey)
+            defaults.removeObject(forKey: Self.batchProbeInProgressKey)
+        }
+        guard !defaults.bool(forKey: Self.batchProbeCrashedKey) else {
+            report.batchNotes.append("No se probó: un diagnóstico anterior se cerró en este paso.")
+            return
+        }
+
+        let selector = NSSelectorFromString(Self.batchSelectorName)
+        guard let method = class_getClassMethod(PHAssetResource.self, selector),
+              method_getNumberOfArguments(method) == 6,
+              Self.typeCode(ofReturnOf: method) == "@",
+              Self.typeCode(ofArgument: 2, of: method) == "@",
+              (UInt32(3)...5).allSatisfy({ index in
+                  let code = Self.typeCode(ofArgument: index, of: method)
+                  return code == "B" || code == "c"
+              }) else {
+            report.batchNotes.append("Este iOS no tiene la consulta en lote con la forma esperada.")
+            return
+        }
+        typealias BatchCall = @convention(c) (AnyObject, Selector, NSArray, Bool, Bool, Bool) -> Unmanaged<AnyObject>?
+        let call = unsafeBitCast(method_getImplementation(method), to: BatchCall.self)
+
+        let assets = descriptors.compactMap { adapter.asset(for: $0.id) }
+        let half = assets.count / 2
+        guard half >= 10 else { return }
+        let groups: [(label: String, includeMetadata: Bool, assets: [PHAsset])] = [
+            ("sin metadatos", false, Array(assets[..<half])),
+            ("con metadatos", true, Array(assets[half...])),
+        ]
+        let canGroup = PhotoKitAssetHints.isSafeGetter("assetLocalIdentifier", in: PHAssetResource.self, expectingObject: true)
+
+        defaults.set(true, forKey: Self.batchProbeInProgressKey)
+        defer { defaults.removeObject(forKey: Self.batchProbeInProgressKey) }
+
+        let clock = ContinuousClock()
+        for group in groups {
+            if Task.isCancelled { return }
+            var resources: [PHAssetResource] = []
+            var resultType = "nil"
+            let start = clock.now
+            autoreleasepool {
+                let result = call(PHAssetResource.self as AnyObject, selector, group.assets as NSArray, false, group.includeMetadata, false)?
+                    .takeUnretainedValue()
+                if let result {
+                    resultType = String(describing: type(of: result))
+                }
+                Self.collectResources(result, depth: 0, into: &resources)
+            }
+            let elapsed = Self.milliseconds(start.duration(to: clock.now))
+            let msPerAsset = elapsed / Double(group.assets.count)
+
+            var byAsset: [String: (count: Int, bytes: Int64)] = [:]
+            if canGroup {
+                for resource in resources {
+                    guard let id = resource.value(forKey: "assetLocalIdentifier") as? String else { continue }
+                    var entry = byAsset[id] ?? (count: 0, bytes: 0)
+                    entry.count += 1
+                    entry.bytes += Self.localBytes(of: resource)
+                    byAsset[id] = entry
+                }
+            }
+
+            // Exact reference after the batch, so caching can only help the public call.
+            var matches = 0
+            for asset in group.assets {
+                let reference = PHAssetResource.assetResources(for: asset)
+                let referenceBytes = reference.reduce(Int64(0)) { $0 + Self.localBytes(of: $1) }
+                if let entry = byAsset[asset.localIdentifier], entry.count == reference.count, entry.bytes == referenceBytes {
+                    matches += 1
+                }
+            }
+
+            report.batchNotes.append(
+                "\(group.label): \(group.assets.count) elementos en \(ScanDiagnosticsReport.decimal(elapsed, 1)) ms (\(ScanDiagnosticsReport.decimal(msPerAsset, 3)) ms c/u) · devuelve \(resultType) con \(resources.count) archivos · coincide en \(matches) de \(group.assets.count)"
+            )
+            if report.batchMsPerAsset == nil || matches > report.batchMatches {
+                report.batchMsPerAsset = msPerAsset
+                report.batchMatches = matches
+                report.batchCompared = group.assets.count
+            }
+        }
+    }
+
+    private static func localBytes(of resource: PHAssetResource) -> Int64 {
+        PhotoKitSizeMeasurer.metadataBreakdown(for: resource)?.localBytes ?? 0
+    }
+
+    private static func collectResources(_ object: Any?, depth: Int, into resources: inout [PHAssetResource]) {
+        guard depth < 4, let object else { return }
+        if let resource = object as? PHAssetResource {
+            resources.append(resource)
+        } else if let dictionary = object as? NSDictionary {
+            for value in dictionary.allValues {
+                collectResources(value, depth: depth + 1, into: &resources)
+            }
+        } else if let array = object as? NSArray {
+            for element in array {
+                collectResources(element, depth: depth + 1, into: &resources)
+            }
+        } else if let set = object as? NSSet {
+            for element in set {
+                collectResources(element, depth: depth + 1, into: &resources)
+            }
+        }
+    }
+
+    private static func typeCode(ofReturnOf method: Method) -> Character? {
+        let encoding = method_copyReturnType(method)
+        defer { free(encoding) }
+        return String(cString: encoding).drop(while: { "rnNoORV".contains($0) }).first
+    }
+
+    private static func typeCode(ofArgument index: UInt32, of method: Method) -> Character? {
+        guard let encoding = method_copyArgumentType(method, index) else { return nil }
+        defer { free(encoding) }
+        return String(cString: encoding).drop(while: { "rnNoORV".contains($0) }).first
     }
 
     // MARK: - Internal Photos API probes

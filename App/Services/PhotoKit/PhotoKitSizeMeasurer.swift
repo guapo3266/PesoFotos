@@ -27,12 +27,64 @@ nonisolated final class PhotoKitSizeMeasurer: AssetSizeMeasuring, Sendable {
             return Self.unverifiableResult(method: descriptor.mediaKind == .video ? .avURLAssetTotalAllocated : .resourceStreamByteCount)
         }
 
+        // Most assets are settled from the asset record alone (no resource list); see PhotoKitAssetHints.
+        switch PhotoKitAssetHints.decide(for: asset, descriptor: descriptor) {
+        case .cloudOnly:
+            return AssetMeasurementResult(
+                availability: .cloudOnly,
+                totalLocalBytes: 0,
+                primaryMethod: .assetOriginalMetadata
+            )
+        case .localOriginal(let bytes, let filename, let uti):
+            return Self.originalOnlyResult(bytes: bytes, filename: filename, uti: uti, descriptor: descriptor)
+        case .needsResources:
+            break
+        }
+
         switch descriptor.mediaKind {
         case .video:
             return await measureVideo(asset: asset, descriptor: descriptor)
         case .photo:
             return await measureResources(Self.fetchResources(for: asset))
         }
+    }
+
+    /// Result for an unedited, non-Live original whose size came from the asset record.
+    static func originalOnlyResult(
+        bytes: Int64,
+        filename: String?,
+        uti: String?,
+        descriptor: RawAssetDescriptor
+    ) -> AssetMeasurementResult {
+        let resourceType: PHAssetResourceType = descriptor.mediaKind == .video ? .video : .photo
+        let typeLabel = PhotoKitErrorMapper.resourceTypeLabel(for: resourceType)
+        let utIdentifier = uti ?? (descriptor.mediaKind == .video ? "public.movie" : "public.image")
+        return AssetMeasurementResult(
+            availability: .local,
+            totalLocalBytes: bytes,
+            primaryMethod: .assetOriginalMetadata,
+            breakdown: [
+                ResourceSizeBreakdown(
+                    typeLabel: typeLabel,
+                    filename: filename,
+                    utIdentifier: utIdentifier,
+                    localBytes: bytes,
+                    availability: .local,
+                    method: .assetOriginalMetadata
+                ),
+            ],
+            resources: [
+                ResourceDescriptor(
+                    typeRawValue: resourceType.rawValue,
+                    typeLabel: typeLabel,
+                    filename: filename,
+                    utIdentifier: utIdentifier,
+                    conformsToRAW: false,
+                    pixelWidth: descriptor.pixelWidth,
+                    pixelHeight: descriptor.pixelHeight
+                ),
+            ]
+        )
     }
 
     private func measureVideo(asset: PHAsset, descriptor: RawAssetDescriptor) async -> AssetMeasurementResult {

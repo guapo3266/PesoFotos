@@ -1,4 +1,5 @@
 import Foundation
+import PesoFotosCore
 @testable import PesoFotos
 import Testing
 
@@ -142,6 +143,85 @@ struct ScanDiagnosticsReportTests {
 
         report.keyProbes = [report.keyProbes[0]]
         #expect(report.conclusions.contains { $0.hasPrefix("Ninguna de las 1 propiedades internas") })
+    }
+
+    @Test("Summarizes the shortcut and every disagreement with the exact measurement")
+    func summarizesShortcut() {
+        var report = makeReport(concurrency: [])
+        report.hintsAvailable = true
+        report.hintValidated = 1_500
+        report.hintCloudSkips = 880
+        report.hintLocalShortcuts = 560
+        report.hintNeedsResources = 60
+        report.hintMsPerAsset = 0.012
+
+        let clean = report.conclusions
+        #expect(clean.contains {
+            $0 == "Ruta rápida: evita la consulta lenta en el 96% (880 solo iCloud y 560 con el tamaño del original) y coincide con la medición exacta en 1500 de 1500, a 0.012 ms por elemento."
+        })
+        #expect(!clean.contains { $0.hasPrefix("La ruta rápida falló") })
+
+        report.hintCloudWrong = 2
+        report.hintMissedBytes = 3_400_000
+        report.hintLocalWrong = 1
+        report.hintOvercountBytes = 1_200_000
+        #expect(report.conclusions.contains {
+            $0 == "La ruta rápida falló en 3: 2 locales tomados por iCloud (3.4 MB sin contar) y 1 con otro tamaño (1.2 MB de más)."
+        })
+        #expect(report.text.contains("- Solo iCloud sin consulta: 880 (fallos: 2, 3.4 MB sin contar)"))
+    }
+
+    @Test("Does not blame properties the scan no longer reads")
+    func ignoresUnreadProperties() {
+        var report = makeReport(concurrency: [])
+        report.propertySliceSize = 1_000
+        report.propertyCosts = [
+            DiagnosticPropertyCost(name: "originalResourceChoice", msPerThousand: 520, usedByScan: false),
+        ]
+
+        #expect(!report.conclusions.contains { $0.contains("originalResourceChoice") })
+        #expect(report.text.contains("- originalResourceChoice: +520 ms (no se lee al escanear)"))
+    }
+
+    @Test("Reports the scan rate once it is no longer bound by the resource query")
+    func reportsFastScanRate() {
+        var report = makeReport(concurrency: [
+            ConcurrencySample(level: 1, itemCount: 250, seconds: 0.05),
+            ConcurrencySample(level: 16, itemCount: 250, seconds: 0.04),
+        ])
+        report.batchMsPerAsset = 0.08
+        report.batchCompared = 100
+        report.batchMatches = 100
+
+        let conclusions = report.conclusions
+        #expect(conclusions.contains { $0.hasPrefix("El escaneo ya mide ~6250 elementos por segundo (con 16 a la vez)") })
+        #expect(!conclusions.contains { $0.contains("escala") })
+        #expect(conclusions.contains {
+            $0 == "Consulta en lote (privada): 0.080 ms por elemento frente a 2.90 ms una por una; coincide en 100 de 100."
+        })
+    }
+
+    @Test("Original-size shortcut never takes RAW files and builds a one-resource result")
+    func originalShortcutResult() {
+        #expect(PhotoKitAssetHints.conformsToRAW("com.adobe.raw-image"))
+        #expect(PhotoKitAssetHints.conformsToRAW("public.camera-raw-image"))
+        #expect(!PhotoKitAssetHints.conformsToRAW("public.heic"))
+        #expect(!PhotoKitAssetHints.conformsToRAW("public.jpeg"))
+
+        let descriptor = RawAssetDescriptor(id: "a", mediaKind: .photo, pixelWidth: 4032, pixelHeight: 3024)
+        let result = PhotoKitSizeMeasurer.originalOnlyResult(
+            bytes: 2_400_000,
+            filename: "IMG_0001.HEIC",
+            uti: "public.heic",
+            descriptor: descriptor
+        )
+        #expect(result.availability == .local)
+        #expect(result.totalLocalBytes == 2_400_000)
+        #expect(result.primaryMethod == .assetOriginalMetadata)
+        #expect(result.breakdown.count == 1)
+        #expect(result.resources.first?.filename == "IMG_0001.HEIC")
+        #expect(result.resources.first?.typeRawValue == 1)
+        #expect(!result.isRAW)
     }
 
     @Test("Seeded shuffles are repeatable")

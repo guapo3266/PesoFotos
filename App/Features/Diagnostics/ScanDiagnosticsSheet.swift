@@ -73,6 +73,26 @@ struct ScanDiagnosticsSheet: View {
             }
         }
 
+        if report.hintValidated > 0 {
+            Section("Ruta rápida (\(report.hintValidated) comparados con la medición exacta)") {
+                LabeledContent("Solo iCloud sin consulta", value: "\(report.hintCloudSkips) · fallos \(report.hintCloudWrong)")
+                LabeledContent("Tamaño del original sin consulta", value: "\(report.hintLocalShortcuts) · fallos \(report.hintLocalWrong)")
+                LabeledContent("Necesitan la consulta", value: "\(report.hintNeedsResources)")
+                if let hintMs = report.hintMsPerAsset {
+                    row("Coste por elemento", milliseconds: hintMs)
+                }
+            }
+        }
+
+        if !report.batchNotes.isEmpty {
+            Section("Consulta en lote (privada)") {
+                ForEach(report.batchNotes, id: \.self) { note in
+                    Text(note)
+                        .font(.footnote)
+                }
+            }
+        }
+
         Section("Peticiones a la vez") {
             let fastest = report.bestConcurrency?.itemsPerSecond ?? 0
             ForEach(report.concurrency) { sample in
@@ -107,6 +127,7 @@ struct ScanDiagnosticsSheet: View {
                 ForEach(report.propertyCosts) { cost in
                     LabeledContent(cost.name, value: "+" + ScanDiagnosticsReport.decimal(cost.msPerThousand, 0))
                         .monospacedDigit()
+                        .foregroundStyle(cost.usedByScan ? .primary : .secondary)
                 }
             }
         }
